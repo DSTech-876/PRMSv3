@@ -34,26 +34,76 @@ class ProcurementInventoryBridge
      */
     public static function getPOForGrn(PDO $pdo, int $poId): ?array
     {
+        // Vendor resolution order: commitment's selected quote → RFQ awarded
+        // quote → the quote flagged is_selected. rfq_vendors.vendor_name is used
+        // when the vendor is not in the vendors master (vendor_id NULL).
         $stmt = $pdo->prepare("
-            SELECT po.po_id, po.po_number, po.po_total,
-                   po.status, po.created_at,
-                   v.vendor_id, v.vendor_name
+            SELECT po.po_id, po.po_number, po.po_total, po.status, po.created_at,
+                   c.commitment_id, c.request_id, c.rfq_id AS commitment_rfq_id,
+                   pr.request_number, pr.description AS request_description,
+                   pr.branch_id AS request_branch_id, pr.currency AS request_currency,
+                   b.branch_name AS request_branch_name,
+                   r.rfq_id, r.rfq_number,
+                   COALESCE(rq1.quote_id, rq2.quote_id, rq3.quote_id) AS quote_id,
+                   COALESCE(rv1.rfq_vendor_id, rv2.rfq_vendor_id, rv3.rfq_vendor_id) AS rfq_vendor_id,
+                   COALESCE(rv1.vendor_id, rv2.vendor_id, rv3.vendor_id) AS vendor_id,
+                   COALESCE(v1.vendor_name, rv1.vendor_name,
+                            v2.vendor_name, rv2.vendor_name,
+                            v3.vendor_name, rv3.vendor_name) AS vendor_name,
+                   COALESCE(v1.contact_person, v2.contact_person, v3.contact_person) AS vendor_contact,
+                   COALESCE(rq1.currency, rq2.currency, rq3.currency) AS quote_currency,
+                   COALESCE(rq1.quote_amount, rq2.quote_amount, rq3.quote_amount) AS quote_amount
             FROM purchase_orders po
-            LEFT JOIN commitments c ON po.commitment_id = c.commitment_id
-            LEFT JOIN rfq_quotes rq ON c.selected_quote_id = rq.quote_id
-            LEFT JOIN rfq_vendors rv ON rq.rfq_vendor_id = rv.rfq_vendor_id
-            LEFT JOIN vendors v ON rv.vendor_id = v.vendor_id
+            LEFT JOIN commitments c            ON po.commitment_id = c.commitment_id
+            LEFT JOIN procurement_requests pr  ON pr.request_id = c.request_id
+            LEFT JOIN branches b               ON b.branch_id = pr.branch_id
+            LEFT JOIN rfqs r                   ON r.rfq_id = COALESCE(c.rfq_id, (SELECT MAX(rfq_id) FROM rfqs WHERE request_id = c.request_id))
+            LEFT JOIN rfq_quotes rq1           ON rq1.quote_id = c.selected_quote_id
+            LEFT JOIN rfq_vendors rv1          ON rv1.rfq_vendor_id = rq1.rfq_vendor_id
+            LEFT JOIN vendors v1               ON v1.vendor_id = rv1.vendor_id
+            LEFT JOIN rfq_quotes rq2           ON rq2.quote_id = r.awarded_quote_id
+            LEFT JOIN rfq_vendors rv2          ON rv2.rfq_vendor_id = rq2.rfq_vendor_id
+            LEFT JOIN vendors v2               ON v2.vendor_id = rv2.vendor_id
+            LEFT JOIN rfq_vendors rv3          ON rv3.rfq_id = r.rfq_id
+                                              AND rv3.rfq_vendor_id = (SELECT q.rfq_vendor_id FROM rfq_quotes q JOIN rfq_vendors x ON x.rfq_vendor_id = q.rfq_vendor_id WHERE x.rfq_id = r.rfq_id AND q.is_selected = 1 ORDER BY q.quote_id LIMIT 1)
+            LEFT JOIN rfq_quotes rq3           ON rq3.rfq_vendor_id = rv3.rfq_vendor_id AND rq3.is_selected = 1
+            LEFT JOIN vendors v3               ON v3.vendor_id = rv3.vendor_id
             WHERE po.po_id = ?
+            LIMIT 1
         ");
         $stmt->execute([$poId]);
         $po = $stmt->fetch(PDO::FETCH_ASSOC);
         if (!$po) return null;
 
+        // Request line items (with any asset tagging done by Property Management
+        // during quote review).
+        $requestItems = [];
+        if (!empty($po['request_id'])) {
+            try {
+                $ri = $pdo->prepare("
+                    SELECT item_id, item_name, specification, quantity, remarks,
+                           asset_type_id, asset_item_type_id
+                    FROM procurement_request_items
+                    WHERE request_id = ?
+                    ORDER BY item_id
+                ");
+                $ri->execute([(int) $po['request_id']]);
+                $requestItems = $ri->fetchAll(PDO::FETCH_ASSOC);
+            } catch (PDOException $e) {
+                $ri = $pdo->prepare("SELECT item_id, item_name, specification, quantity, remarks, NULL AS asset_type_id, NULL AS asset_item_type_id FROM procurement_request_items WHERE request_id = ? ORDER BY item_id");
+                $ri->execute([(int) $po['request_id']]);
+                $requestItems = $ri->fetchAll(PDO::FETCH_ASSOC);
+            }
+        }
+
         $stmt = $pdo->prepare("
             SELECT poi.po_item_id, poi.description, poi.qty, poi.unit_price,
                    (poi.qty * poi.unit_price) AS line_total,
                    im.item_id AS matched_item_id,
-                   im.item_name AS matched_item_name
+                   im.item_name AS matched_item_name,
+                   im.asset_type_id AS matched_asset_type_id,
+                   im.asset_item_type_id AS matched_asset_item_type_id,
+                   im.item_domain AS matched_item_domain
             FROM po_items poi
             LEFT JOIN inv_items im ON im.item_status = 'ACTIVE'
                 AND LOWER(im.item_name) LIKE LOWER(CONCAT('%', SUBSTRING_INDEX(poi.description, ' ', 3), '%'))
@@ -64,7 +114,53 @@ class ProcurementInventoryBridge
         $stmt->execute([$poId]);
         $items = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-        return ['po' => $po, 'items' => $items];
+        // Attach the matching request item (by name) to each PO line so the GRN
+        // can inherit the PMO's asset classification / item type.
+        $used = [];
+        foreach ($items as &$line) {
+            $line['request_item_id']            = null;
+            $line['request_asset_type_id']      = null;
+            $line['request_asset_item_type_id'] = null;
+            $line['request_specification']      = null;
+            $match = self::matchRequestItem($line['description'] ?? '', $requestItems, $used);
+            if ($match) {
+                $used[] = (int) $match['item_id'];
+                $line['request_item_id']            = (int) $match['item_id'];
+                $line['request_asset_type_id']      = $match['asset_type_id'] ? (int) $match['asset_type_id'] : null;
+                $line['request_asset_item_type_id'] = $match['asset_item_type_id'] ? (int) $match['asset_item_type_id'] : null;
+                $line['request_specification']      = $match['specification'];
+            }
+        }
+        unset($line);
+
+        return ['po' => $po, 'items' => $items, 'request_items' => $requestItems];
+    }
+
+    /**
+     * Find the request item that best matches a PO line description.
+     * Exact (case-insensitive) name match first, then prefix / containment.
+     */
+    private static function matchRequestItem(string $description, array $requestItems, array $used): ?array
+    {
+        $norm = static fn($s) => strtolower(trim(preg_replace('/\s+/', ' ', (string) $s)));
+        $d = $norm($description);
+        if ($d === '') return null;
+
+        foreach ($requestItems as $ri) {
+            if (in_array((int) $ri['item_id'], $used, true)) continue;
+            if ($norm($ri['item_name']) === $d) return $ri;
+        }
+        foreach ($requestItems as $ri) {
+            if (in_array((int) $ri['item_id'], $used, true)) continue;
+            $n = $norm($ri['item_name']);
+            if ($n !== '' && (strpos($d, $n) === 0 || strpos($n, $d) === 0)) return $ri;
+        }
+        foreach ($requestItems as $ri) {
+            if (in_array((int) $ri['item_id'], $used, true)) continue;
+            $n = $norm($ri['item_name']);
+            if ($n !== '' && (strpos($d, $n) !== false || strpos($n, $d) !== false)) return $ri;
+        }
+        return null;
     }
 
     /**
@@ -95,46 +191,71 @@ class ProcurementInventoryBridge
 
         $grnNumber = InventoryService::generateDocNumber($pdo, 'GRN', 'inv_goods_received', 'grn_number');
 
+        $noteParts = ["Auto-created from PO {$po['po_number']}"];
+        if (!empty($po['request_number'])) $noteParts[] = "Request {$po['request_number']}";
+        if (!empty($po['rfq_number']))     $noteParts[] = "RFQ {$po['rfq_number']}";
+        if (!empty($po['vendor_name']))    $noteParts[] = "Vendor: {$po['vendor_name']}";
+        if (!empty($po['request_description'])) $noteParts[] = "Purpose: " . mb_substr(trim($po['request_description']), 0, 300);
+        $notes = implode(' | ', $noteParts);
+
         $pdo->beginTransaction();
         try {
             $pdo->prepare("
                 INSERT INTO inv_goods_received
-                    (grn_number, po_reference, procurement_po_id, supplier_name,
+                    (grn_number, po_reference, procurement_po_id, procurement_request_id, rfq_id,
+                     supplier_vendor_id, supplier_name,
                      received_date, received_by, receiving_location_id,
                      notes, status, created_at)
-                VALUES (?, ?, ?, ?, CURDATE(), ?, ?, ?, 'DRAFT', NOW())
+                VALUES (?, ?, ?, ?, ?, ?, ?, CURDATE(), ?, ?, ?, 'DRAFT', NOW())
             ")->execute([
                 $grnNumber,
                 $po['po_number'],
                 $poId,
+                !empty($po['request_id']) ? (int) $po['request_id'] : null,
+                !empty($po['rfq_id']) ? (int) $po['rfq_id'] : null,
+                !empty($po['vendor_id']) ? (int) $po['vendor_id'] : null,
                 $po['vendor_name'] ?? '',
                 $receivedByUserId,
                 $receivingLocationId,
-                "Auto-created from PO {$po['po_number']}",
+                $notes,
             ]);
             $grnId = (int) $pdo->lastInsertId();
 
             $insertItem = $pdo->prepare("
                 INSERT INTO inv_grn_items
-                    (grn_id, item_id, quantity_expected, quantity_received,
-                     quantity_accepted, quantity_rejected, unit_cost, condition_on_receipt)
-                VALUES (?, ?, ?, 0, 0, 0, ?, 'GOOD')
+                    (grn_id, item_id, po_item_id, request_item_id, line_description,
+                     quantity_expected, quantity_received, quantity_accepted, quantity_rejected,
+                     unit_cost, condition_on_receipt, destination_location_id,
+                     register_as_asset, asset_type_id, asset_item_type_id, ar_location_id)
+                VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, 'GOOD', ?, ?, ?, ?, ?)
             ");
 
             foreach ($items as $line) {
                 $itemId = $line['matched_item_id'] ? (int) $line['matched_item_id'] : null;
-                if (!$itemId) continue; // Skip lines without a matched inventory item
+
+                $assetTypeId     = $line['request_asset_type_id']      ?: ($line['matched_asset_type_id']      ?? null);
+                $assetItemTypeId = $line['request_asset_item_type_id'] ?: ($line['matched_asset_item_type_id'] ?? null);
+                $registerAsAsset = ($assetItemTypeId || in_array($line['matched_item_domain'] ?? '', ['ASSET', 'BOTH'], true)) ? 1 : 0;
 
                 $insertItem->execute([
                     $grnId,
                     $itemId,
+                    (int) $line['po_item_id'],
+                    $line['request_item_id'],
+                    mb_substr(trim((string) $line['description']), 0, 255),
                     (float) $line['qty'],
                     (float) $line['unit_price'],
+                    $receivingLocationId,
+                    $registerAsAsset,
+                    $assetTypeId ? (int) $assetTypeId : null,
+                    $assetItemTypeId ? (int) $assetItemTypeId : null,
+                    $receivingLocationId,
                 ]);
             }
 
             logInventoryAudit($pdo, 'inv_goods_received', $grnId, 'CREATED',
-                "Draft GRN auto-created from PO {$po['po_number']}");
+                "Draft GRN auto-created from PO {$po['po_number']}"
+                . (!empty($po['request_number']) ? " (request {$po['request_number']})" : ''));
 
             $pdo->commit();
         } catch (Throwable $e) {

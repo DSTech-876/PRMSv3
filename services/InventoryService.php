@@ -1663,8 +1663,21 @@ function getAssetItemTypeGroups(PDO $pdo, bool $activeOnly = true): array
 {
     try {
         $where = $activeOnly ? "WHERE is_active = 1" : "";
+        try {
+            return $pdo->query(
+                "SELECT group_id, group_code, group_name, description, sort_order, is_active, asset_type_id
+                 FROM inv_asset_item_type_groups
+                 $where
+                 ORDER BY sort_order, group_name"
+            )->fetchAll(PDO::FETCH_ASSOC);
+        } catch (PDOException $e) {
+            // asset_type_id added by migration 2026_12_10; tolerate older schemas
+            if (strpos($e->getMessage(), '42S22') === false && strpos($e->getMessage(), '1054') === false) {
+                throw $e;
+            }
+        }
         return $pdo->query(
-            "SELECT group_id, group_code, group_name, description, sort_order, is_active
+            "SELECT group_id, group_code, group_name, description, sort_order, is_active, NULL AS asset_type_id
              FROM inv_asset_item_type_groups
              $where
              ORDER BY sort_order, group_name"
@@ -1699,15 +1712,32 @@ function getAssetItemTypes(PDO $pdo, ?int $groupId = null, bool $activeOnly = tr
             $params[]     = $groupId;
         }
         $where = $conditions ? 'WHERE ' . implode(' AND ', $conditions) : '';
-        $stmt  = $pdo->prepare(
-            "SELECT t.item_type_id, t.group_id, t.type_code, t.type_name, t.description, t.sort_order, t.is_active,
-                    g.group_code, g.group_name
+        $sqlWithClass = "SELECT t.item_type_id, t.group_id, t.type_code, t.type_name, t.description, t.sort_order, t.is_active,
+                    g.group_code, g.group_name,
+                    t.asset_type_id AS own_asset_type_id, g.asset_type_id AS group_asset_type_id,
+                    COALESCE(t.asset_type_id, g.asset_type_id) AS asset_type_id
              FROM inv_asset_item_types t
              JOIN inv_asset_item_type_groups g ON t.group_id = g.group_id
              $where
-             ORDER BY g.sort_order, t.sort_order, t.type_code"
-        );
-        $stmt->execute($params);
+             ORDER BY g.sort_order, t.sort_order, t.type_code";
+        $sqlLegacy = "SELECT t.item_type_id, t.group_id, t.type_code, t.type_name, t.description, t.sort_order, t.is_active,
+                    g.group_code, g.group_name,
+                    NULL AS own_asset_type_id, NULL AS group_asset_type_id, NULL AS asset_type_id
+             FROM inv_asset_item_types t
+             JOIN inv_asset_item_type_groups g ON t.group_id = g.group_id
+             $where
+             ORDER BY g.sort_order, t.sort_order, t.type_code";
+        try {
+            $stmt = $pdo->prepare($sqlWithClass);
+            $stmt->execute($params);
+        } catch (PDOException $e) {
+            // asset_type_id columns added by migration 2026_12_10; tolerate older schemas
+            if (strpos($e->getMessage(), '42S22') === false && strpos($e->getMessage(), '1054') === false) {
+                throw $e;
+            }
+            $stmt = $pdo->prepare($sqlLegacy);
+            $stmt->execute($params);
+        }
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
     } catch (PDOException $e) {
         if (strpos($e->getMessage(), '1146') !== false || strpos($e->getMessage(), '42S02') !== false) {
@@ -1715,6 +1745,283 @@ function getAssetItemTypes(PDO $pdo, ?int $groupId = null, bool $activeOnly = tr
         }
         throw $e;
     }
+}
+
+/**
+ * Asset item types filtered to a given Asset Classification (asset_types).
+ * A type belongs to a classification when its own asset_type_id matches, or
+ * when it has no override and its group's asset_type_id matches.
+ */
+function getAssetItemTypesForClassification(PDO $pdo, ?int $assetTypeId, bool $activeOnly = true): array
+{
+    $all = getAssetItemTypes($pdo, null, $activeOnly);
+    if ($assetTypeId === null) {
+        return $all;
+    }
+    return array_values(array_filter($all, static function ($t) use ($assetTypeId) {
+        return (int) ($t['asset_type_id'] ?? 0) === $assetTypeId;
+    }));
+}
+
+/**
+ * Type segment of an asset code: the item type code without whitespace
+ * ("OM 34" -> "OM34").
+ */
+function assetCodeTypeSegment(string $typeCode): string
+{
+    return strtoupper(preg_replace('/\s+/', '', trim($typeCode)));
+}
+
+/**
+ * Next sequence number for assets of a given item type at a location.
+ *
+ * Asset codes are LOCATION/TYPE/SEQ (e.g. GC.7B/OM34/3). The sequence is the
+ * highest numeric suffix already used for that LOCATION/TYPE prefix across the
+ * asset register (inv_asset_details.asset_code) and catalogue codes
+ * (inv_items.item_code), plus one.
+ */
+function nextAssetCodeSequence(PDO $pdo, string $locationCode, string $typeCode): int
+{
+    $prefix = trim($locationCode) . '/' . assetCodeTypeSegment($typeCode) . '/';
+    $like   = str_replace(['%', '_'], ['\\%', '\\_'], $prefix) . '%';
+    $len    = strlen($prefix) + 1;
+
+    $max = 0;
+    $queries = [
+        "SELECT asset_code FROM inv_asset_details WHERE asset_code LIKE ? ESCAPE '\\'",
+        "SELECT item_code  FROM inv_items         WHERE item_code  LIKE ? ESCAPE '\\'",
+    ];
+    foreach ($queries as $sql) {
+        try {
+            $stmt = $pdo->prepare($sql);
+            $stmt->execute([$like]);
+        } catch (PDOException $e) {
+            continue;
+        }
+        while (($code = $stmt->fetchColumn()) !== false) {
+            $suffix = substr((string) $code, $len - 1);
+            if ($suffix !== false && preg_match('/^(\d+)/', $suffix, $m)) {
+                $max = max($max, (int) $m[1]);
+            }
+        }
+    }
+    return $max + 1;
+}
+
+/**
+ * Build the next free asset code for a location + asset item type.
+ * Pass $offset to reserve several consecutive codes in one go.
+ */
+function generateAssetCode(PDO $pdo, string $locationCode, string $typeCode, int $offset = 0): string
+{
+    $seq = nextAssetCodeSequence($pdo, $locationCode, $typeCode) + $offset;
+    return trim($locationCode) . '/' . assetCodeTypeSegment($typeCode) . '/' . $seq;
+}
+
+/**
+ * Whether an asset code is already in use (asset register or catalogue).
+ */
+function assetCodeExists(PDO $pdo, string $assetCode): bool
+{
+    foreach (['SELECT 1 FROM inv_asset_details WHERE asset_code = ?', 'SELECT 1 FROM inv_items WHERE item_code = ?'] as $sql) {
+        try {
+            $s = $pdo->prepare($sql);
+            $s->execute([$assetCode]);
+            if ($s->fetchColumn()) {
+                return true;
+            }
+        } catch (PDOException $e) {
+            continue;
+        }
+    }
+    return false;
+}
+
+/**
+ * Register one asset in the Asset Register from a received GRN line.
+ *
+ * Creates an ASSET inv_items row cloned from the catalogue item (so the asset
+ * carries the catalogue name / make / UoM / classification) with item_code set
+ * to the asset code, then inserts the matching inv_asset_details record.
+ *
+ * $data keys: asset_code (optional, generated when blank), location_code,
+ * type_code, asset_type_id, asset_item_type_id, acquired_date, purchase_cost,
+ * condition, asset_status, custodian, custodian_role, secondary_custodian,
+ * site, building, floor_room, address, location_id, serial_number,
+ * warranty_provider, warranty_start_date, warranty_end_date, warranty_period,
+ * warranty_reference, warranty_status, grn_id, grn_item_id, item_name,
+ * description, uom_id, manufacturer, model.
+ *
+ * Returns [item_id, asset_code].
+ */
+function registerAssetFromGrnLine(PDO $pdo, ?int $sourceItemId, array $data, ?int $userId): array
+{
+    $source = [];
+    if ($sourceItemId) {
+        $s = $pdo->prepare("SELECT * FROM inv_items WHERE item_id = ?");
+        $s->execute([$sourceItemId]);
+        $source = $s->fetch(PDO::FETCH_ASSOC) ?: [];
+    }
+
+    $assetCode = trim((string) ($data['asset_code'] ?? ''));
+    if ($assetCode === '' || assetCodeExists($pdo, $assetCode)) {
+        $assetCode = generateAssetCode($pdo, (string) $data['location_code'], (string) $data['type_code']);
+    }
+
+    $itemName = trim((string) ($data['item_name'] ?? ($source['item_name'] ?? '')));
+    if ($itemName === '') {
+        $itemName = $assetCode;
+    }
+
+    $uomId = $data['uom_id'] ?? ($source['uom_id'] ?? null);
+    if (!$uomId) {
+        $uomId = (int) $pdo->query("SELECT uom_id FROM inv_units_of_measure ORDER BY uom_id LIMIT 1")->fetchColumn();
+    }
+
+    $assetTypeId = !empty($data['asset_type_id']) ? (int) $data['asset_type_id'] : (!empty($source['asset_type_id']) ? (int) $source['asset_type_id'] : null);
+    $assetItemTypeId = !empty($data['asset_item_type_id']) ? (int) $data['asset_item_type_id'] : (!empty($source['asset_item_type_id']) ? (int) $source['asset_item_type_id'] : null);
+
+    $ins = $pdo->prepare("
+        INSERT INTO inv_items (
+            item_code, item_name, description, category_id, subcategory_id, uom_id,
+            manufacturer, model, serial_number_flag,
+            item_status, item_domain, asset_type_id, asset_item_type_id, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 'ASSET', ?, ?, ?)
+    ");
+    $ins->execute([
+        mb_substr($assetCode, 0, 50),
+        mb_substr($itemName, 0, 200),
+        ($data['description'] ?? null) ?: ($source['description'] ?? null),
+        $source['category_id'] ?? null,
+        $source['subcategory_id'] ?? null,
+        $uomId,
+        ($data['manufacturer'] ?? null) ?: ($source['manufacturer'] ?? null),
+        ($data['model'] ?? null) ?: ($source['model'] ?? null),
+        !empty($data['serial_number']) ? 1 : (int) ($source['serial_number_flag'] ?? 0),
+        $assetTypeId,
+        $assetItemTypeId,
+        $userId,
+    ]);
+    $itemId = (int) $pdo->lastInsertId();
+
+    $nz = static function ($v, int $max = 150) {
+        $v = trim((string) ($v ?? ''));
+        return $v === '' ? null : mb_substr($v, 0, $max);
+    };
+
+    $det = $pdo->prepare("
+        INSERT INTO inv_asset_details (
+            item_id, asset_code, serial_number, acquired_date, purchase_cost,
+            asset_condition, asset_status, custodian_name, custodian_role, secondary_custodian,
+            site, building, floor_room, address, location_id,
+            warranty_provider, warranty_start_date, warranty_end_date, warranty_period,
+            warranty_reference, warranty_status,
+            asset_item_type_id, grn_id, grn_item_id, source_item_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ");
+    $det->execute([
+        $itemId,
+        mb_substr($assetCode, 0, 50),
+        $nz($data['serial_number'] ?? null, 100),
+        $nz($data['acquired_date'] ?? null, 10),
+        isset($data['purchase_cost']) && $data['purchase_cost'] !== '' ? (float) $data['purchase_cost'] : null,
+        $nz($data['condition'] ?? null, 100),
+        $nz($data['asset_status'] ?? null, 100),
+        $nz($data['custodian'] ?? null),
+        $nz($data['custodian_role'] ?? null),
+        $nz($data['secondary_custodian'] ?? null),
+        $nz($data['site'] ?? null),
+        $nz($data['building'] ?? null),
+        $nz($data['floor_room'] ?? null),
+        $nz($data['address'] ?? null, 255),
+        !empty($data['location_id']) ? (int) $data['location_id'] : null,
+        $nz($data['warranty_provider'] ?? null),
+        $nz($data['warranty_start_date'] ?? null, 10),
+        $nz($data['warranty_end_date'] ?? null, 10),
+        $nz($data['warranty_period'] ?? null, 100),
+        $nz($data['warranty_reference'] ?? null),
+        $nz($data['warranty_status'] ?? null, 50),
+        $assetItemTypeId,
+        !empty($data['grn_id']) ? (int) $data['grn_id'] : null,
+        !empty($data['grn_item_id']) ? (int) $data['grn_item_id'] : null,
+        $sourceItemId ?: null,
+    ]);
+
+    return [$itemId, $assetCode];
+}
+
+/**
+ * Register every unit of a GRN line in the Asset Register.
+ *
+ * $grn is the inv_goods_received row, $line the inv_grn_items row (as stored,
+ * including the ar_* capture columns). Skips lines that are not flagged
+ * register_as_asset, rejected, already registered or missing an item type.
+ *
+ * Returns the list of asset codes created.
+ */
+function registerGrnLineAssets(PDO $pdo, array $grn, array $line, int $userId): array
+{
+    if (empty($line['register_as_asset']) || empty($line['asset_item_type_id'])) return [];
+    if (($line['condition_on_receipt'] ?? 'GOOD') === 'REJECTED') return [];
+    if (!empty($line['assets_registered_at'])) return [];
+
+    $qty = (float) ($line['quantity_accepted'] ?? 0);
+    if ($qty <= 0) $qty = (float) ($line['quantity_received'] ?? 0);
+    $units = (int) floor($qty);
+    if ($units <= 0) return [];
+
+    $t = $pdo->prepare("SELECT type_code FROM inv_asset_item_types WHERE item_type_id = ?");
+    $t->execute([(int) $line['asset_item_type_id']]);
+    $typeCode = $t->fetchColumn();
+    if (!$typeCode) return [];
+
+    $locId = !empty($line['ar_location_id']) ? (int) $line['ar_location_id'] : (int) ($grn['receiving_location_id'] ?? 0);
+    $l = $pdo->prepare("SELECT location_id, location_code, site_campus, building, floor, room_storage_area FROM inv_locations WHERE location_id = ?");
+    $l->execute([$locId]);
+    $loc = $l->fetch(PDO::FETCH_ASSOC);
+    if (!$loc) throw new Exception("Asset location not found for GRN line.");
+
+    $sourceItemId = !empty($line['item_id']) ? (int) $line['item_id'] : null;
+    $codes = [];
+    for ($u = 0; $u < $units; $u++) {
+        [, $code] = registerAssetFromGrnLine($pdo, $sourceItemId, [
+            'asset_code'          => $u === 0 ? ($line['asset_code'] ?? null) : null,
+            'location_code'       => $loc['location_code'],
+            'type_code'           => $typeCode,
+            'asset_type_id'       => $line['asset_type_id'] ?? null,
+            'asset_item_type_id'  => $line['asset_item_type_id'],
+            'item_name'           => $sourceItemId ? null : ($line['line_description'] ?? null),
+            'description'         => $line['line_description'] ?? null,
+            'acquired_date'       => $grn['received_date'] ?? date('Y-m-d'),
+            'purchase_cost'       => (float) ($line['unit_cost'] ?? 0) > 0 ? (float) $line['unit_cost'] : null,
+            'condition'           => $line['ar_condition'] ?? null,
+            'asset_status'        => $line['ar_asset_status'] ?? null,
+            'custodian'           => $line['ar_custodian'] ?? null,
+            'custodian_role'      => ($line['ar_custodian_role'] ?? '') ?: 'Property Management Officer',
+            'secondary_custodian' => $line['ar_secondary_custodian'] ?? null,
+            'site'                => ($line['ar_site'] ?? '') ?: ($loc['site_campus'] ?? null),
+            'building'            => ($line['ar_building'] ?? '') ?: ($loc['building'] ?? null),
+            'floor_room'          => ($line['ar_floor_room'] ?? '') ?: trim(($loc['floor'] ?? '') . ' ' . ($loc['room_storage_area'] ?? '')),
+            'address'             => $line['ar_address'] ?? null,
+            'location_id'         => $loc['location_id'],
+            'serial_number'       => ($u === 0 || $units === 1) ? ($line['serial_number'] ?? null) : null,
+            'warranty_provider'   => ($line['ar_warranty_provider'] ?? '') ?: ($grn['supplier_name'] ?? null),
+            'warranty_start_date' => $line['ar_warranty_start_date'] ?? null,
+            'warranty_end_date'   => $line['ar_warranty_end_date'] ?? null,
+            'warranty_period'     => $line['ar_warranty_period'] ?? null,
+            'warranty_reference'  => ($line['ar_warranty_reference'] ?? '') ?: ($grn['invoice_number'] ?? null),
+            'warranty_status'     => $line['ar_warranty_status'] ?? null,
+            'grn_id'              => $grn['grn_id'] ?? null,
+            'grn_item_id'         => $line['grn_item_id'] ?? null,
+        ], $userId);
+        $codes[] = $code;
+    }
+
+    if (!empty($line['grn_item_id'])) {
+        $pdo->prepare("UPDATE inv_grn_items SET asset_code = ?, assets_registered_at = NOW() WHERE grn_item_id = ?")
+            ->execute([$codes[0], (int) $line['grn_item_id']]);
+    }
+    return $codes;
 }
 
 /** Approved top-level Primary Asset Types (Ministry of Finance alignment). */

@@ -87,7 +87,7 @@ try {
     );
 
     pop(
-        "Draft GRN created from PO {$poRow['po_number']}. Please verify quantities and complete receiving.",
+        "Draft GRN created from PO {$poRow['po_number']} with request, supplier and line details pre-filled. Please verify quantities, complete Asset Register details and finish receiving.",
         "/inventory/receiving/add.php?id=$grnId",
         2000,
         'success'

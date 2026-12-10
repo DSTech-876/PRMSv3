@@ -21,14 +21,27 @@ $grn = $grn->fetch(PDO::FETCH_ASSOC);
 if (!$grn) { pop("GRN not found.", "/inventory/receiving/list.php", 1800, 'warning'); exit; }
 
 $lineItems = $pdo->prepare("
-    SELECT gi.*, i.item_code, i.item_name, um.uom_code, i.inspection_required
+    SELECT gi.*, i.item_code, i.item_name, um.uom_code, i.inspection_required,
+           t.type_code AS asset_type_code, t.type_name AS asset_type_name
     FROM inv_grn_items gi
-    JOIN inv_items i ON gi.item_id = i.item_id
+    LEFT JOIN inv_items i ON gi.item_id = i.item_id
     LEFT JOIN inv_units_of_measure um ON i.uom_id = um.uom_id
+    LEFT JOIN inv_asset_item_types t ON t.item_type_id = gi.asset_item_type_id
     WHERE gi.grn_id = ?
+    ORDER BY gi.grn_item_id
 ");
 $lineItems->execute([$grnId]);
 $lineItems = $lineItems->fetchAll(PDO::FETCH_ASSOC);
+
+/* Assets registered from this GRN (per line) */
+$registeredAssets = [];
+try {
+    $ra = $pdo->prepare("SELECT grn_item_id, item_id, asset_code FROM inv_asset_details WHERE grn_id = ? ORDER BY asset_detail_id");
+    $ra->execute([$grnId]);
+    foreach ($ra->fetchAll(PDO::FETCH_ASSOC) as $r) {
+        $registeredAssets[(int) $r['grn_item_id']][] = $r;
+    }
+} catch (Throwable $e) { /* pre-migration schema */ }
 
 /* Handle inspection and acceptance actions */
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -66,11 +79,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // Accept goods — move stock into inventory
             requireOpenPeriod($pdo);
 
+            $registeredCodes = [];
             foreach ($lineItems as $li) {
                 $acceptedQty = (float) $li['quantity_accepted'];
                 if ($acceptedQty <= 0) $acceptedQty = (float) $li['quantity_received'];
 
-                if ($acceptedQty > 0) {
+                // Asset Register records for lines flagged as assets
+                foreach (registerGrnLineAssets($pdo, $grn, $li, (int) $_SESSION['user_id']) as $code) {
+                    $registeredCodes[] = $code;
+                }
+
+                if ($acceptedQty > 0 && !empty($li['item_id'])) {
                     increaseStock($pdo, $li['item_id'], $grn['receiving_location_id'], $acceptedQty, [
                         'batch_lot_number' => $li['batch_lot_number'],
                         'serial_number' => $li['serial_number'],
@@ -101,7 +120,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // Create and lock GRN document
             createAndLockDocument($pdo, 'GOODS_RECEIVED_NOTE', 'inv_goods_received', $grnId, "GRN " . $grn['grn_number'] . " accepted");
 
-            logInventoryAudit($pdo, 'inv_goods_received', $grnId, 'ACCEPTED', "GRN accepted and stock recorded");
+            logInventoryAudit($pdo, 'inv_goods_received', $grnId, 'ACCEPTED', "GRN accepted and stock recorded"
+                . ($registeredCodes ? '; assets registered: ' . implode(', ', array_slice($registeredCodes, 0, 20)) : ''));
         }
 
         $pdo->commit();
@@ -170,13 +190,19 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                         <th>Item Code</th><th>Item Name</th><th>Lot</th><th>Batch</th><th>Serial</th>
                         <th>Expiry</th><th class="text-end">Qty Recv</th><th class="text-end">Accepted</th>
                         <th class="text-end">Rejected</th><th class="text-end">Unit Cost</th><th>Condition</th>
+                        <th>Asset Register</th>
                     </tr>
                 </thead>
                 <tbody>
                     <?php foreach ($lineItems as $li): ?>
                     <tr>
-                        <td><code><?= htmlspecialchars($li['item_code']) ?></code></td>
-                        <td><?= htmlspecialchars($li['item_name']) ?></td>
+                        <td><code><?= htmlspecialchars($li['item_code'] ?? '—') ?></code></td>
+                        <td>
+                            <?= htmlspecialchars($li['item_name'] ?? ($li['line_description'] ?? '')) ?>
+                            <?php if (!empty($li['item_name']) && !empty($li['line_description']) && $li['line_description'] !== $li['item_name']): ?>
+                            <br><small class="text-muted"><?= htmlspecialchars($li['line_description']) ?></small>
+                            <?php endif; ?>
+                        </td>
                         <td><?= htmlspecialchars($li['lot_number'] ?: '-') ?></td>
                         <td><?= htmlspecialchars($li['batch_number'] ?: '-') ?></td>
                         <td><?= htmlspecialchars($li['serial_number'] ?: '-') ?></td>
@@ -188,6 +214,24 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                         <td>
                             <?php $cc = match($li['condition_on_receipt']) { 'GOOD' => 'success', 'DAMAGED' => 'warning', 'REJECTED' => 'danger', default => 'secondary' }; ?>
                             <span class="badge bg-<?= $cc ?>"><?= $li['condition_on_receipt'] ?></span>
+                        </td>
+                        <td>
+                            <?php if (!empty($li['register_as_asset'])): ?>
+                                <?php $codes = $registeredAssets[(int) $li['grn_item_id']] ?? []; ?>
+                                <?php if ($codes): ?>
+                                    <?php foreach ($codes as $c): ?>
+                                    <a href="/inventory/items/view.php?id=<?= (int) $c['item_id'] ?>" class="badge bg-primary text-decoration-none font-monospace"><?= htmlspecialchars($c['asset_code']) ?></a>
+                                    <?php endforeach; ?>
+                                <?php else: ?>
+                                    <span class="badge bg-secondary">Pending</span>
+                                    <?php if (!empty($li['asset_code'])): ?><code><?= htmlspecialchars($li['asset_code']) ?></code><?php endif; ?>
+                                <?php endif; ?>
+                                <?php if (!empty($li['asset_type_code'])): ?>
+                                <br><small class="text-muted"><?= htmlspecialchars($li['asset_type_code'] . ' – ' . $li['asset_type_name']) ?></small>
+                                <?php endif; ?>
+                            <?php else: ?>
+                                <span class="text-muted">—</span>
+                            <?php endif; ?>
                         </td>
                     </tr>
                     <?php endforeach; ?>
@@ -211,7 +255,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                     <tbody>
                         <?php foreach ($lineItems as $li): ?>
                         <tr>
-                            <td><code><?= htmlspecialchars($li['item_code']) ?></code> <?= htmlspecialchars($li['item_name']) ?></td>
+                            <td><code><?= htmlspecialchars($li['item_code'] ?? '—') ?></code> <?= htmlspecialchars($li['item_name'] ?? ($li['line_description'] ?? '')) ?></td>
                             <td><?= number_format($li['quantity_received'], 2) ?></td>
                             <td>
                                 <select name="inspection_status[<?= $li['grn_item_id'] ?>]" class="form-select form-select-sm">
