@@ -2052,6 +2052,13 @@ function registerAssetFromGrnLine(PDO $pdo, ?int $sourceItemId, array $data, ?in
         $source = $s->fetch(PDO::FETCH_ASSOC) ?: [];
     }
 
+    // Serialise on the LOCATION/TYPE/ prefix before checking whether the
+    // caller-supplied (preview) code is free: without this, concurrent
+    // submissions of the same preview both see it unused and deadlock on the
+    // unique-index insert instead of queuing here and taking the next number.
+    $prefix = trim((string) $data['location_code']) . '/' . assetCodeTypeSegment((string) $data['type_code']) . '/';
+    lockAssetCodePrefix($pdo, $prefix);
+
     $assetCode = trim((string) ($data['asset_code'] ?? ''));
     if ($assetCode === '' || assetCodeExists($pdo, $assetCode)) {
         $assetCode = generateAssetCode($pdo, (string) $data['location_code'], (string) $data['type_code']);

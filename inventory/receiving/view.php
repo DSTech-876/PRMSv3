@@ -53,8 +53,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         // The whole inspect / accept unit of work is retried when InnoDB aborts
         // it with a deadlock or lock-wait timeout (asset code allocation and
         // stock updates take row locks that concurrent GRNs may contend on).
-        runWithTransactionConflictRetry($pdo, function (PDO $pdo) use ($action, $grn, $grnId, $loadLineItems, &$lineItems): void {
-            if ($action === 'inspect' && has_permission('inspect_goods') && in_array($grn['status'], ['DRAFT', 'RECEIVED', 'INSPECTION'])) {
+        runWithTransactionConflictRetry($pdo, function (PDO $pdo) use ($action, $grnId, $loadLineItems, &$lineItems): void {
+            // Lock and re-read the GRN header on every attempt, before touching
+            // the lines. The status / location / dates captured before the
+            // transaction may be stale: a concurrent acceptance can commit
+            // between attempts, and acting on the old status would reset a
+            // COMPLETED GRN to INSPECTED (allowing a duplicate stock receipt)
+            // or record stock twice.
+            $lockGrn = $pdo->prepare("SELECT * FROM inv_goods_received WHERE grn_id = ?" . (dbSupportsSelectForUpdate($pdo) ? ' FOR UPDATE' : ''));
+            $lockGrn->execute([$grnId]);
+            $grn = $lockGrn->fetch(PDO::FETCH_ASSOC);
+            if (!$grn) throw new Exception("GRN not found.");
+            $currentStatus = (string) $grn['status'];
+
+            if ($action === 'inspect' && has_permission('inspect_goods')) {
+                if (!in_array($currentStatus, ['DRAFT', 'RECEIVED', 'INSPECTION'], true)) {
+                    throw new Exception("GRN can no longer be inspected (status: " . ($currentStatus ?: 'unknown') . ").");
+                }
+
                 // Recording inspection results moves the GRN out of the editable
                 // DRAFT / INSPECTION states, so the lines must already satisfy
                 // every acceptance rule (quantities, catalogue item or asset
@@ -89,18 +105,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 logInventoryAudit($pdo, 'inv_goods_received', $grnId, 'INSPECTED', "Inspection completed: $overallResult");
 
-            } elseif ($action === 'accept' && in_array($grn['status'], ['INSPECTED', 'RECEIVED'])) {
+            } elseif ($action === 'accept') {
                 // Accept goods — move stock into inventory
-                requireOpenPeriod($pdo);
-
-                // Lock the GRN and re-check its status so two concurrent acceptances
-                // cannot both record stock / register assets.
-                $lockGrn = $pdo->prepare("SELECT status FROM inv_goods_received WHERE grn_id = ?" . (dbSupportsSelectForUpdate($pdo) ? ' FOR UPDATE' : ''));
-                $lockGrn->execute([$grnId]);
-                $currentStatus = $lockGrn->fetchColumn();
                 if (!in_array($currentStatus, ['INSPECTED', 'RECEIVED'], true)) {
                     throw new Exception("GRN has already been processed (status: " . ($currentStatus ?: 'unknown') . ").");
                 }
+                requireOpenPeriod($pdo);
 
                 // Re-read the lines inside the transaction and apply the same
                 // completion rules as inventory/receiving/add.php before touching
