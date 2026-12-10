@@ -1779,17 +1779,25 @@ function assetCodeTypeSegment(string $typeCode): string
  * highest numeric suffix already used for that LOCATION/TYPE prefix across the
  * asset register (inv_asset_details.asset_code) and catalogue codes
  * (inv_items.item_code), plus one.
+ *
+ * Inside a transaction (on engines that support it) the lookup is a locking
+ * read, so concurrent allocators for the same prefix serialise on the index
+ * range and see each other's committed codes instead of both choosing the
+ * same number.
  */
 function nextAssetCodeSequence(PDO $pdo, string $locationCode, string $typeCode): int
 {
     $prefix = trim($locationCode) . '/' . assetCodeTypeSegment($typeCode) . '/';
-    $like   = str_replace(['%', '_'], ['\\%', '\\_'], $prefix) . '%';
+    // Use '!' as the LIKE escape character: a backslash would itself need
+    // escaping in the SQL literal under MySQL/MariaDB and break the statement.
+    $like   = str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $prefix) . '%';
     $len    = strlen($prefix) + 1;
+    $lock   = dbSupportsSelectForUpdate($pdo) ? ' FOR UPDATE' : '';
 
     $max = 0;
     $queries = [
-        "SELECT asset_code FROM inv_asset_details WHERE asset_code LIKE ? ESCAPE '\\'",
-        "SELECT item_code  FROM inv_items         WHERE item_code  LIKE ? ESCAPE '\\'",
+        "SELECT asset_code FROM inv_asset_details WHERE asset_code LIKE ? ESCAPE '!'" . $lock,
+        "SELECT item_code  FROM inv_items         WHERE item_code  LIKE ? ESCAPE '!'" . $lock,
     ];
     foreach ($queries as $sql) {
         try {
@@ -1823,7 +1831,8 @@ function generateAssetCode(PDO $pdo, string $locationCode, string $typeCode, int
  */
 function assetCodeExists(PDO $pdo, string $assetCode): bool
 {
-    foreach (['SELECT 1 FROM inv_asset_details WHERE asset_code = ?', 'SELECT 1 FROM inv_items WHERE item_code = ?'] as $sql) {
+    $lock = dbSupportsSelectForUpdate($pdo) ? ' FOR UPDATE' : '';
+    foreach (['SELECT 1 FROM inv_asset_details WHERE asset_code = ?' . $lock, 'SELECT 1 FROM inv_items WHERE item_code = ?' . $lock] as $sql) {
         try {
             $s = $pdo->prepare($sql);
             $s->execute([$assetCode]);
@@ -1835,6 +1844,100 @@ function assetCodeExists(PDO $pdo, string $assetCode): bool
         }
     }
     return false;
+}
+
+/**
+ * Whether a PDOException is a unique-key violation (MySQL 1062 / SQLite UNIQUE).
+ */
+function isDuplicateKeyException(PDOException $e): bool
+{
+    if ((string) $e->getCode() === '23000') return true;
+    $msg = $e->getMessage();
+    return strpos($msg, '1062') !== false || stripos($msg, 'Duplicate entry') !== false || stripos($msg, 'UNIQUE constraint failed') !== false;
+}
+
+/**
+ * Admin-configured mandatory Asset Register fields (system_config ar_require_*).
+ * Missing keys default to required.
+ */
+function getAssetRegisterRequiredFields(PDO $pdo): array
+{
+    $required = [];
+    foreach (['ar_require_condition', 'ar_require_status', 'ar_require_custodian', 'ar_require_location', 'ar_require_purchase_cost'] as $key) {
+        try {
+            $s = $pdo->prepare("SELECT config_value FROM system_config WHERE config_key = ?");
+            $s->execute([$key]);
+            $val = $s->fetchColumn();
+            $required[$key] = $val !== false ? (bool) (int) $val : true;
+        } catch (Throwable $e) {
+            $required[$key] = true;
+        }
+    }
+    return $required;
+}
+
+/**
+ * Validate GRN lines before they are inspected or completed.
+ *
+ * $lines use the inv_grn_items column names (quantity_received,
+ * condition_on_receipt, item_id, register_as_asset, asset_item_type_id,
+ * ar_*, unit_cost, line_description). $grn must carry receiving_location_id.
+ *
+ * When $forCompletion is false only positive quantities are enforced (sending
+ * for inspection). When true the full completion rules apply: every
+ * non-rejected line needs a catalogue item or an asset flag, and asset lines
+ * need an item type, the configured Asset Register fields, a whole-number
+ * quantity of at most 500 units and an existing asset location.
+ *
+ * Throws Exception describing the first problem found.
+ */
+function validateGrnLinesForCompletion(PDO $pdo, array $grn, array $lines, bool $forCompletion = true, ?array $arFieldRequired = null): void
+{
+    if (empty($lines)) throw new Exception("At least one item must be added.");
+    $arFieldRequired = $arFieldRequired ?? getAssetRegisterRequiredFields($pdo);
+    $receivingLocationId = (int) ($grn['receiving_location_id'] ?? 0);
+
+    $locationExists = static function (int $id) use ($pdo): bool {
+        if ($id <= 0) return false;
+        $s = $pdo->prepare("SELECT 1 FROM inv_locations WHERE location_id = ?");
+        $s->execute([$id]);
+        return (bool) $s->fetchColumn();
+    };
+    $typeExists = static function (int $id) use ($pdo): bool {
+        if ($id <= 0) return false;
+        $s = $pdo->prepare("SELECT 1 FROM inv_asset_item_types WHERE item_type_id = ?");
+        $s->execute([$id]);
+        return (bool) $s->fetchColumn();
+    };
+
+    foreach ($lines as $ln) {
+        $desc  = trim((string) ($ln['line_description'] ?? ''));
+        $iid   = (int) ($ln['item_id'] ?? 0);
+        $label = $desc !== '' ? $desc : ('item #' . $iid);
+        $qr    = (float) ($ln['quantity_received'] ?? 0);
+        $cond  = (string) ($ln['condition_on_receipt'] ?? 'GOOD');
+
+        if ($qr <= 0) throw new Exception("Quantity received must be greater than zero for '$label'.");
+        if (!$forCompletion || $cond === 'REJECTED') continue;
+
+        $isAsset = !empty($ln['register_as_asset']);
+        if ($iid <= 0 && !$isAsset) {
+            throw new Exception("Select an inventory item for '$label' (or mark it to be registered as an asset) before completing the GRN.");
+        }
+        if (!$isAsset) continue;
+
+        $typeId = (int) ($ln['asset_item_type_id'] ?? 0);
+        if ($typeId <= 0) throw new Exception("Asset Item Type is required for '$label' to register it in the Asset Register.");
+        if (!$typeExists($typeId)) throw new Exception("Invalid asset item type selected on line '$label'.");
+        if (!empty($arFieldRequired['ar_require_condition']) && trim((string) ($ln['ar_condition'] ?? '')) === '') throw new Exception("Asset Condition is required for '$label'.");
+        if (!empty($arFieldRequired['ar_require_status']) && trim((string) ($ln['ar_asset_status'] ?? '')) === '') throw new Exception("Asset Status is required for '$label'.");
+        if (!empty($arFieldRequired['ar_require_custodian']) && trim((string) ($ln['ar_custodian'] ?? '')) === '') throw new Exception("Custodian is required for '$label'.");
+        $arLocationId = !empty($ln['ar_location_id']) ? (int) $ln['ar_location_id'] : $receivingLocationId;
+        if (!empty($arFieldRequired['ar_require_location']) && !$locationExists($arLocationId)) throw new Exception("Asset location is required for '$label'.");
+        if (!empty($arFieldRequired['ar_require_purchase_cost']) && (float) ($ln['unit_cost'] ?? 0) <= 0) throw new Exception("Unit cost (purchase cost) is required for '$label'.");
+        if (floor($qr) != $qr) throw new Exception("Asset lines must have a whole-number quantity ('$label').");
+        if ($qr > 500) throw new Exception("Cannot register more than 500 assets from a single line ('$label').");
+    }
 }
 
 /**
@@ -1888,20 +1991,34 @@ function registerAssetFromGrnLine(PDO $pdo, ?int $sourceItemId, array $data, ?in
             item_status, item_domain, asset_type_id, asset_item_type_id, created_by
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 'ASSET', ?, ?, ?)
     ");
-    $ins->execute([
-        mb_substr($assetCode, 0, 50),
-        mb_substr($itemName, 0, 200),
-        ($data['description'] ?? null) ?: ($source['description'] ?? null),
-        $source['category_id'] ?? null,
-        $source['subcategory_id'] ?? null,
-        $uomId,
-        ($data['manufacturer'] ?? null) ?: ($source['manufacturer'] ?? null),
-        ($data['model'] ?? null) ?: ($source['model'] ?? null),
-        !empty($data['serial_number']) ? 1 : (int) ($source['serial_number_flag'] ?? 0),
-        $assetTypeId,
-        $assetItemTypeId,
-        $userId,
-    ]);
+    $insParams = static function (string $code) use ($itemName, $data, $source, $uomId, $assetTypeId, $assetItemTypeId, $userId): array {
+        return [
+            mb_substr($code, 0, 50),
+            mb_substr($itemName, 0, 200),
+            ($data['description'] ?? null) ?: ($source['description'] ?? null),
+            $source['category_id'] ?? null,
+            $source['subcategory_id'] ?? null,
+            $uomId,
+            ($data['manufacturer'] ?? null) ?: ($source['manufacturer'] ?? null),
+            ($data['model'] ?? null) ?: ($source['model'] ?? null),
+            !empty($data['serial_number']) ? 1 : (int) ($source['serial_number_flag'] ?? 0),
+            $assetTypeId,
+            $assetItemTypeId,
+            $userId,
+        ];
+    };
+    // A concurrent registration may take the chosen code between the sequence
+    // lookup and the insert; on a duplicate key re-read the sequence and retry.
+    $attempt = 0;
+    while (true) {
+        try {
+            $ins->execute($insParams($assetCode));
+            break;
+        } catch (PDOException $e) {
+            if (!isDuplicateKeyException($e) || ++$attempt >= 5) throw $e;
+            $assetCode = generateAssetCode($pdo, (string) $data['location_code'], (string) $data['type_code']);
+        }
+    }
     $itemId = (int) $pdo->lastInsertId();
 
     $nz = static function ($v, int $max = 150) {
@@ -1965,6 +2082,16 @@ function registerGrnLineAssets(PDO $pdo, array $grn, array $line, int $userId): 
     if (($line['condition_on_receipt'] ?? 'GOOD') === 'REJECTED') return [];
     if (!empty($line['assets_registered_at'])) return [];
 
+    // Re-read the registration marker under lock: the caller's copy of the line
+    // may predate a concurrent acceptance that already created the assets.
+    if (!empty($line['grn_item_id'])) {
+        $chk = $pdo->prepare("SELECT assets_registered_at FROM inv_grn_items WHERE grn_item_id = ?" . (dbSupportsSelectForUpdate($pdo) ? ' FOR UPDATE' : ''));
+        $chk->execute([(int) $line['grn_item_id']]);
+        $marker = $chk->fetchColumn();
+        if ($marker === false) return [];
+        if (!empty($marker)) return [];
+    }
+
     $qty = (float) ($line['quantity_accepted'] ?? 0);
     if ($qty <= 0) $qty = (float) ($line['quantity_received'] ?? 0);
     $units = (int) floor($qty);
@@ -2018,7 +2145,7 @@ function registerGrnLineAssets(PDO $pdo, array $grn, array $line, int $userId): 
     }
 
     if (!empty($line['grn_item_id'])) {
-        $pdo->prepare("UPDATE inv_grn_items SET asset_code = ?, assets_registered_at = NOW() WHERE grn_item_id = ?")
+        $pdo->prepare("UPDATE inv_grn_items SET asset_code = ?, assets_registered_at = CURRENT_TIMESTAMP WHERE grn_item_id = ?")
             ->execute([$codes[0], (int) $line['grn_item_id']]);
     }
     return $codes;

@@ -20,18 +20,21 @@ $grn->execute([$grnId]);
 $grn = $grn->fetch(PDO::FETCH_ASSOC);
 if (!$grn) { pop("GRN not found.", "/inventory/receiving/list.php", 1800, 'warning'); exit; }
 
-$lineItems = $pdo->prepare("
-    SELECT gi.*, i.item_code, i.item_name, um.uom_code, i.inspection_required,
-           t.type_code AS asset_type_code, t.type_name AS asset_type_name
-    FROM inv_grn_items gi
-    LEFT JOIN inv_items i ON gi.item_id = i.item_id
-    LEFT JOIN inv_units_of_measure um ON i.uom_id = um.uom_id
-    LEFT JOIN inv_asset_item_types t ON t.item_type_id = gi.asset_item_type_id
-    WHERE gi.grn_id = ?
-    ORDER BY gi.grn_item_id
-");
-$lineItems->execute([$grnId]);
-$lineItems = $lineItems->fetchAll(PDO::FETCH_ASSOC);
+$loadLineItems = static function (PDO $pdo, int $grnId, bool $lock = false): array {
+    $stmt = $pdo->prepare("
+        SELECT gi.*, i.item_code, i.item_name, um.uom_code, i.inspection_required,
+               t.type_code AS asset_type_code, t.type_name AS asset_type_name
+        FROM inv_grn_items gi
+        LEFT JOIN inv_items i ON gi.item_id = i.item_id
+        LEFT JOIN inv_units_of_measure um ON i.uom_id = um.uom_id
+        LEFT JOIN inv_asset_item_types t ON t.item_type_id = gi.asset_item_type_id
+        WHERE gi.grn_id = ?
+        ORDER BY gi.grn_item_id
+    " . ($lock && dbSupportsSelectForUpdate($pdo) ? ' FOR UPDATE' : ''));
+    $stmt->execute([$grnId]);
+    return $stmt->fetchAll(PDO::FETCH_ASSOC);
+};
+$lineItems = $loadLineItems($pdo, $grnId);
 
 /* Assets registered from this GRN (per line) */
 $registeredAssets = [];
@@ -50,6 +53,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $pdo->beginTransaction();
 
         if ($action === 'inspect' && has_permission('inspect_goods') && in_array($grn['status'], ['DRAFT', 'RECEIVED', 'INSPECTION'])) {
+            // Drafts may hold undelivered (zero-quantity) lines; inspection needs real quantities
+            validateGrnLinesForCompletion($pdo, $grn, $lineItems, false);
+
             // Update line-item inspection results
             $inspResults = $_POST['inspection_status'] ?? [];
             $inspNotes = $_POST['inspection_notes'] ?? [];
@@ -78,6 +84,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } elseif ($action === 'accept' && in_array($grn['status'], ['INSPECTED', 'RECEIVED'])) {
             // Accept goods — move stock into inventory
             requireOpenPeriod($pdo);
+
+            // Lock the GRN and re-check its status so two concurrent acceptances
+            // cannot both record stock / register assets.
+            $lockGrn = $pdo->prepare("SELECT status FROM inv_goods_received WHERE grn_id = ?" . (dbSupportsSelectForUpdate($pdo) ? ' FOR UPDATE' : ''));
+            $lockGrn->execute([$grnId]);
+            $currentStatus = $lockGrn->fetchColumn();
+            if (!in_array($currentStatus, ['INSPECTED', 'RECEIVED'], true)) {
+                throw new Exception("GRN has already been processed (status: " . ($currentStatus ?: 'unknown') . ").");
+            }
+
+            // Re-read the lines inside the transaction and apply the same
+            // completion rules as inventory/receiving/add.php before touching
+            // stock or the Asset Register.
+            $lineItems = $loadLineItems($pdo, $grnId, true);
+            validateGrnLinesForCompletion($pdo, $grn, $lineItems, true);
 
             $registeredCodes = [];
             foreach ($lineItems as $li) {
