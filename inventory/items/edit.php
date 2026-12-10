@@ -147,7 +147,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $params = [
             $itemName,
             trim($_POST['description'] ?? ''),
-            (int) $_POST['category_id'],
+            (int) ($_POST['category_id'] ?? 0) ?: null,
             ($_POST['subcategory_id'] ?? null) ?: null,
             (int) $_POST['uom_id'],
             (float) ($_POST['pack_size'] ?? 1),
@@ -450,8 +450,8 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                     <textarea name="description" class="form-control" rows="2"><?= htmlspecialchars($f['description'] ?? '') ?></textarea>
                 </div>
                 <div class="col-md-4">
-                    <label class="form-label">Category <span class="text-danger">*</span></label>
-                    <select name="category_id" class="form-select" required>
+                    <label class="form-label">Category <small class="text-muted">(legacy, optional)</small></label>
+                    <select name="category_id" class="form-select">
                         <option value="">Select...</option>
                         <?php foreach ($categories as $cat): ?>
                         <option value="<?= $cat['category_id'] ?>" <?= $f['category_id'] == $cat['category_id'] ? 'selected' : '' ?>>

@@ -4,7 +4,6 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/config/page_guard.php';
 require_once $_SERVER['DOCUMENT_ROOT'] . '/config/db.php';
 require_once __DIR__ . '/../check_setup.php';
 
-$categories = getCategories($pdo);
 $uoms = getUnitsOfMeasure($pdo);
 $critClasses = getCriticalityClasses($pdo);
 $acctClasses = getAccountingClasses($pdo);
@@ -74,37 +73,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $itemName = trim($_POST['item_name'] ?? '');
         if (empty($itemName)) throw new Exception("Item name is required.");
 
-        $categoryId = (int) ($_POST['category_id'] ?? 0);
-        if ($categoryId <= 0) throw new Exception("Category is required.");
-
-        // Handle inline subcategory creation
-        $newSubcatName = trim($_POST['new_subcategory_name'] ?? '');
+        // Category / subcategory are no longer captured on this form; the
+        // classification is driven by Primary Asset Type + Asset Classification.
+        $categoryId    = null;
         $subcategoryId = null;
-        $rawSubcat     = $_POST['subcategory_id'] ?? '';
-        if (!empty($newSubcatName)) {
-            // Generate a unique category_code from parent code + name slug
-            $parentRow = $pdo->prepare("SELECT category_code FROM inv_categories WHERE category_id = ?");
-            $parentRow->execute([$categoryId]);
-            $parentCode = $parentRow->fetchColumn() ?: 'CAT';
-            $nameSlug   = substr(strtoupper(preg_replace('/[^A-Za-z0-9]+/', '_', $newSubcatName)), 0, 10);
-            $baseCode   = substr($parentCode . '_' . $nameSlug, 0, 18);
-            $code       = $baseCode;
-            $suffix     = 2;
-            $codeChk    = $pdo->prepare("SELECT COUNT(*) FROM inv_categories WHERE category_code = ?");
-            do {
-                $codeChk->execute([$code]);
-                if ((int) $codeChk->fetchColumn() === 0) break;
-                $code = substr($baseCode, 0, 17) . $suffix++;
-                if ($suffix >= 100) throw new Exception("Could not generate a unique code for subcategory '$newSubcatName'. Please try a different name.");
-            } while (true);
-            $insSubcat = $pdo->prepare(
-                "INSERT INTO inv_categories (category_name, category_code, parent_category_id, is_active) VALUES (?, ?, ?, 1)"
-            );
-            $insSubcat->execute([$newSubcatName, $code, $categoryId]);
-            $subcategoryId = (int) $pdo->lastInsertId();
-        } elseif ($rawSubcat !== '' && $rawSubcat !== '__new__') {
-            $subcategoryId = (int) $rawSubcat ?: null;
-        }
 
         $uomId = (int) ($_POST['uom_id'] ?? 0);
         if ($uomId <= 0) throw new Exception("Unit of measure is required.");
@@ -389,29 +361,6 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                     <textarea name="description" class="form-control" rows="2"><?= htmlspecialchars($_POST['description'] ?? '') ?></textarea>
                 </div>
                 <div class="col-md-4">
-                    <label class="form-label">Category <span class="text-danger">*</span></label>
-                    <select name="category_id" id="categorySelect" class="form-select" required>
-                        <option value="">Select...</option>
-                        <?php foreach ($categories as $cat): ?>
-                        <option value="<?= $cat['category_id'] ?>" <?= ($_POST['category_id'] ?? '') == $cat['category_id'] ? 'selected' : '' ?>>
-                            <?= htmlspecialchars($cat['category_name']) ?>
-                        </option>
-                        <?php endforeach; ?>
-                    </select>
-                </div>
-                <div class="col-md-4">
-                    <label class="form-label">Subcategory</label>
-                    <select name="subcategory_id" id="subcategorySelect" class="form-select">
-                        <option value="">— None —</option>
-                        <option value="__new__">+ Add new subcategory…</option>
-                    </select>
-                    <div id="newSubcatField" class="mt-2" style="display:none">
-                        <input type="text" name="new_subcategory_name" id="newSubcatName" class="form-control"
-                               placeholder="New subcategory name"
-                               value="<?= htmlspecialchars($_POST['new_subcategory_name'] ?? '') ?>">
-                    </div>
-                </div>
-                <div class="col-md-4">
                     <label class="form-label">Unit of Measure <span class="text-danger">*</span></label>
                     <select name="uom_id" class="form-select" required>
                         <option value="">Select...</option>
@@ -444,7 +393,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                 </div>
                 <div class="col-md-6" id="assetTypeGroup" style="<?= in_array($_POST['item_domain'] ?? 'INVENTORY', ['ASSET','BOTH']) ? '' : 'display:none' ?>">
                     <label class="form-label">Asset Classification (Property, Plant, and Equipment)</label>
-                    <select name="asset_type_id" class="form-select">
+                    <select name="asset_type_id" id="assetClassSelect" class="form-select">
                         <option value="">— Select classification —</option>
                         <?php foreach ($assetTypes as $at): ?>
                         <option value="<?= $at['asset_type_id'] ?>" <?= ($_POST['asset_type_id'] ?? '') == $at['asset_type_id'] ? 'selected' : '' ?>>
@@ -482,12 +431,14 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                             endif;
                         ?>
                         <option value="<?= $ait['item_type_id'] ?>"
+                            data-asset-type-id="<?= (int) ($ait['asset_type_id'] ?? 0) ?>"
                             <?= ($_POST['asset_item_type_id'] ?? '') == $ait['item_type_id'] ? 'selected' : '' ?>>
                             <?= htmlspecialchars($ait['type_code'] . ' — ' . $ait['type_name']) ?>
                         </option>
                         <?php endforeach; ?>
                         <?php if ($prevGroup !== null) echo '</optgroup>'; ?>
                     </select>
+                    <small class="text-muted">Filtered by the selected Asset Classification; the type code forms the middle segment of the asset code.</small>
                 </div>
                 <?php endif; ?>
             </div>
@@ -1072,64 +1023,36 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
     toggleTypeGroups();
 }());
 
-// ── Subcategory dynamic loader ──────────────────────────────────────────────
+// ── Asset Item Type filtered by Asset Classification ────────────────────────
 (function () {
-    var catSel        = document.getElementById('categorySelect');
-    var subcatSel     = document.getElementById('subcategorySelect');
-    var newSubcatField = document.getElementById('newSubcatField');
-    var newSubcatName  = document.getElementById('newSubcatName');
+    var clsSel  = document.getElementById('assetClassSelect');
+    var typeSel = document.getElementById('assetItemTypeSelect');
+    if (!clsSel || !typeSel) return;
 
-    if (!catSel || !subcatSel) return;
-
-    var preselectedId  = <?= json_encode($_POST['subcategory_id'] ?? '') ?>;
-    var preselectedNew = <?= json_encode(trim($_POST['new_subcategory_name'] ?? '')) ?>;
-
-    function buildOpts(subs, selectId) {
-        subcatSel.innerHTML = '<option value="">— None —</option>';
-        subs.forEach(function (sub) {
-            var opt = document.createElement('option');
-            opt.value = sub.category_id;
-            opt.textContent = sub.category_name;
-            if (String(sub.category_id) === String(selectId)) opt.selected = true;
-            subcatSel.appendChild(opt);
+    function filterTypes() {
+        var cls = clsSel.value;
+        var keep = false;
+        typeSel.querySelectorAll('option').forEach(function (o) {
+            if (!o.value) return;
+            var show = !cls || o.dataset.assetTypeId === cls;
+            o.hidden = !show; o.disabled = !show;
+            if (o.selected && show) keep = true;
         });
-        var addOpt = document.createElement('option');
-        addOpt.value = '__new__';
-        addOpt.textContent = '+ Add new subcategory\u2026';
-        if (selectId === '__new__') addOpt.selected = true;
-        subcatSel.appendChild(addOpt);
-        // Sync visibility of the "new name" input after options are built
-        syncNewField();
+        if (!keep && typeSel.value) typeSel.value = '';
+        typeSel.querySelectorAll('optgroup').forEach(function (g) {
+            g.hidden = !Array.prototype.some.call(g.querySelectorAll('option'), function (o) { return !o.hidden; });
+        });
     }
 
-    function loadSubcategories(categoryId, selectId, afterLoad) {
-        if (!categoryId) { buildOpts([], selectId); if (afterLoad) afterLoad(); return; }
-        fetch('/inventory/items/get_subcategories.php?category_id=' + encodeURIComponent(categoryId))
-            .then(function (r) { return r.json(); })
-            .then(function (data) { buildOpts(data, selectId); if (afterLoad) afterLoad(); })
-            .catch(function ()   { buildOpts([], selectId); if (afterLoad) afterLoad(); });
-    }
-
-    function syncNewField() {
-        var show = subcatSel.value === '__new__';
-        newSubcatField.style.display = show ? '' : 'none';
-        if (!show && newSubcatName) newSubcatName.value = '';
-    }
-
-    catSel.addEventListener('change', function () {
-        newSubcatField.style.display = 'none';
-        loadSubcategories(catSel.value, '');
+    clsSel.addEventListener('change', filterTypes);
+    typeSel.addEventListener('change', function () {
+        var o = typeSel.selectedOptions[0];
+        if (o && o.dataset.assetTypeId && o.dataset.assetTypeId !== '0' && !clsSel.value) {
+            clsSel.value = o.dataset.assetTypeId;
+            filterTypes();
+        }
     });
-
-    subcatSel.addEventListener('change', syncNewField);
-
-    // Restore state after a failed POST submission
-    var initSelectId = preselectedNew ? '__new__' : preselectedId;
-    if (catSel.value) {
-        loadSubcategories(catSel.value, initSelectId, function () {
-            if (preselectedNew && newSubcatName) newSubcatName.value = preselectedNew;
-        });
-    }
+    filterTypes();
 }());
 
 // ── Cascading location dropdowns ─────────────────────────────────────────────

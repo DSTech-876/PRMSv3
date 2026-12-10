@@ -622,6 +622,129 @@ $canAward = ($committeeCount >= 3 && $reportCount > 0 && $majorityMet);
             <?php endif; ?>
         </div>
 
+        <!-- Property Management: Asset Classification / Item Type tagging (does not affect quote review) -->
+        <?php
+        $canTagAssets = in_array($userRoleName, ['Property Management Officer', 'Admin', 'SuperAdmin'], true);
+        if ($canTagAssets):
+            require_once $_SERVER['DOCUMENT_ROOT'] . '/services/InventoryService.php';
+            $pmRequestItems = [];
+            $pmAssetTypes   = [];
+            $pmItemTypes    = [];
+            try {
+                $s = $pdo->prepare("
+                    SELECT pri.item_id, pri.item_name, pri.specification, pri.quantity,
+                           pri.asset_type_id, pri.asset_item_type_id, pri.asset_type_set_at,
+                           u.full_name AS set_by_name
+                    FROM procurement_request_items pri
+                    LEFT JOIN users u ON u.user_id = pri.asset_type_set_by
+                    WHERE pri.request_id = ?
+                    ORDER BY pri.item_id
+                ");
+                $s->execute([(int) $rfq['request_id']]);
+                $pmRequestItems = $s->fetchAll(PDO::FETCH_ASSOC);
+                $pmAssetTypes   = getAssetTypes($pdo);
+                $pmItemTypes    = getAssetItemTypes($pdo);
+            } catch (Throwable $e) {
+                $pmRequestItems = [];
+            }
+        ?>
+        <?php if (!empty($pmRequestItems) && !empty($pmItemTypes)): ?>
+        <div class="card border-0 shadow-sm mb-4">
+            <div class="card-header bg-white d-flex justify-content-between align-items-center py-3">
+                <h5 class="mb-0"><i class="bi bi-tags text-primary"></i> Asset Classification for Receiving</h5>
+                <span class="badge bg-light text-dark border">Property Management</span>
+            </div>
+            <div class="card-body">
+                <p class="text-muted small mb-3">
+                    Tag each requested item with its Asset Classification and Asset Item Type. These are pulled into the
+                    Goods Received Note when the purchase order is received and drive the auto-generated asset code
+                    (<code>Location/Type/Sequence</code>). This does not affect the quote review.
+                </p>
+                <form method="POST" action="/rfq/set_asset_item_types.php" id="pmAssetTagForm">
+                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(ensureCsrfToken()) ?>">
+                    <input type="hidden" name="rfq_id" value="<?= (int) $rfq_id ?>">
+                    <input type="hidden" name="request_id" value="<?= (int) $rfq['request_id'] ?>">
+                    <div class="table-responsive">
+                        <table class="table table-sm align-middle mb-2">
+                            <thead class="table-light">
+                                <tr>
+                                    <th>Item</th>
+                                    <th class="text-end">Qty</th>
+                                    <th style="width:24%">Asset Classification</th>
+                                    <th style="width:28%">Asset Item Type</th>
+                                    <th>Last set</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                            <?php foreach ($pmRequestItems as $ri): ?>
+                                <tr class="pm-tag-row">
+                                    <td>
+                                        <div class="fw-semibold"><?= htmlspecialchars($ri['item_name']) ?></div>
+                                        <?php if (!empty($ri['specification'])): ?><small class="text-muted"><?= htmlspecialchars(mb_substr($ri['specification'], 0, 120)) ?></small><?php endif; ?>
+                                    </td>
+                                    <td class="text-end"><?= htmlspecialchars((string) $ri['quantity']) ?></td>
+                                    <td>
+                                        <select name="asset_type_id[<?= (int) $ri['item_id'] ?>]" class="form-select form-select-sm pm-class-select">
+                                            <option value="">— Not an asset / any —</option>
+                                            <?php foreach ($pmAssetTypes as $at): ?>
+                                            <option value="<?= (int) $at['asset_type_id'] ?>" <?= (int) ($ri['asset_type_id'] ?? 0) === (int) $at['asset_type_id'] ? 'selected' : '' ?>><?= htmlspecialchars($at['type_name']) ?></option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                    </td>
+                                    <td>
+                                        <select name="asset_item_type_id[<?= (int) $ri['item_id'] ?>]" class="form-select form-select-sm pm-type-select">
+                                            <option value="">— Select —</option>
+                                            <?php $g = null; foreach ($pmItemTypes as $t):
+                                                if ($g !== $t['group_code']) { if ($g !== null) echo '</optgroup>'; $g = $t['group_code']; echo '<optgroup label="' . htmlspecialchars($t['group_code'] . ' – ' . $t['group_name']) . '">'; } ?>
+                                            <option value="<?= (int) $t['item_type_id'] ?>" data-asset-type-id="<?= (int) ($t['asset_type_id'] ?? 0) ?>" <?= (int) ($ri['asset_item_type_id'] ?? 0) === (int) $t['item_type_id'] ? 'selected' : '' ?>>
+                                                <?= htmlspecialchars($t['type_code'] . ' – ' . $t['type_name']) ?>
+                                            </option>
+                                            <?php endforeach; if ($g !== null) echo '</optgroup>'; ?>
+                                        </select>
+                                    </td>
+                                    <td class="small text-muted">
+                                        <?php if (!empty($ri['asset_type_set_at'])): ?>
+                                            <?= htmlspecialchars($ri['set_by_name'] ?? '') ?><br><?= date('d M Y H:i', strtotime($ri['asset_type_set_at'])) ?>
+                                        <?php else: ?>—<?php endif; ?>
+                                    </td>
+                                </tr>
+                            <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                    <button type="submit" class="btn btn-sm btn-primary"><i class="bi bi-save"></i> Save Asset Types</button>
+                </form>
+            </div>
+        </div>
+        <script>
+        (function () {
+            function filterRow(row) {
+                var cls = row.querySelector('.pm-class-select').value;
+                var sel = row.querySelector('.pm-type-select');
+                var keep = false;
+                sel.querySelectorAll('option').forEach(function (o) {
+                    if (!o.value) return;
+                    var show = !cls || o.dataset.assetTypeId === cls;
+                    o.hidden = !show; o.disabled = !show;
+                    if (o.selected && show) keep = true;
+                });
+                if (!keep && sel.value) sel.value = '';
+                sel.querySelectorAll('optgroup').forEach(function (g) {
+                    g.hidden = !Array.prototype.some.call(g.querySelectorAll('option'), function (o) { return !o.hidden; });
+                });
+            }
+            document.querySelectorAll('#pmAssetTagForm .pm-tag-row').forEach(function (row) {
+                filterRow(row);
+                row.querySelector('.pm-class-select').addEventListener('change', function () { filterRow(row); });
+                row.querySelector('.pm-type-select').addEventListener('change', function () {
+                    var o = this.selectedOptions[0], cls = row.querySelector('.pm-class-select');
+                    if (o && o.dataset.assetTypeId !== '0' && !cls.value) { cls.value = o.dataset.assetTypeId; filterRow(row); }
+                });
+            });
+        })();
+        </script>
+        <?php endif; endif; ?>
+
         <!-- Quote Review Summary Card -->
         <?php
         // Check if there are any reviewed quotes

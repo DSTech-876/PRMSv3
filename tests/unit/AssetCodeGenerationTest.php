@@ -1,0 +1,142 @@
+<?php
+
+require_once dirname(__DIR__) . '/bootstrap.php';
+require_once dirname(__DIR__, 2) . '/services/InventoryService.php';
+
+/**
+ * Asset code generation for GRN receiving: LOCATION/TYPE/SEQ (e.g. GC.7B/OM34/3)
+ * where SEQ is the next number for that location + asset item type across the
+ * asset register and catalogue, plus the per-unit registration helper.
+ */
+final class AssetCodeGenerationTest extends PHPUnit\Framework\TestCase
+{
+    private PDO $pdo;
+
+    protected function setUp(): void
+    {
+        $this->pdo = new PDO('sqlite::memory:');
+        $this->pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+
+        $this->pdo->exec("CREATE TABLE inv_items (
+            item_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_code TEXT UNIQUE,
+            item_name TEXT,
+            description TEXT,
+            category_id INTEGER NULL,
+            subcategory_id INTEGER NULL,
+            uom_id INTEGER,
+            manufacturer TEXT,
+            model TEXT,
+            serial_number_flag INTEGER DEFAULT 0,
+            item_status TEXT,
+            item_domain TEXT,
+            asset_type_id INTEGER NULL,
+            asset_item_type_id INTEGER NULL,
+            created_by INTEGER NULL
+        )");
+        $this->pdo->exec("CREATE TABLE inv_asset_details (
+            asset_detail_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_id INTEGER UNIQUE,
+            asset_code TEXT UNIQUE,
+            serial_number TEXT, acquired_date TEXT, purchase_cost REAL,
+            asset_condition TEXT, asset_status TEXT, custodian_name TEXT, custodian_role TEXT, secondary_custodian TEXT,
+            site TEXT, building TEXT, floor_room TEXT, address TEXT, location_id INTEGER,
+            warranty_provider TEXT, warranty_start_date TEXT, warranty_end_date TEXT, warranty_period TEXT,
+            warranty_reference TEXT, warranty_status TEXT,
+            asset_item_type_id INTEGER, grn_id INTEGER, grn_item_id INTEGER, source_item_id INTEGER
+        )");
+        $this->pdo->exec("CREATE TABLE inv_units_of_measure (uom_id INTEGER PRIMARY KEY, uom_code TEXT)");
+        $this->pdo->exec("INSERT INTO inv_units_of_measure VALUES (1, 'EA')");
+    }
+
+    public function testFirstCodeForLocationAndTypeStartsAtOne(): void
+    {
+        $this->assertSame('GC.7B/OM34/1', generateAssetCode($this->pdo, 'GC.7B', 'OM 34'));
+    }
+
+    public function testSequenceContinuesFromHighestExistingSuffixAcrossRegisterAndCatalogue(): void
+    {
+        $this->pdo->exec("INSERT INTO inv_asset_details (item_id, asset_code) VALUES (1, 'GC.7B/OM34/2')");
+        $this->pdo->exec("INSERT INTO inv_items (item_code, item_name) VALUES ('GC.7B/OM34/7', 'Laptop')");
+        // Different type / location must not influence the sequence
+        $this->pdo->exec("INSERT INTO inv_asset_details (item_id, asset_code) VALUES (2, 'GC.7B/OM3/40')");
+        $this->pdo->exec("INSERT INTO inv_asset_details (item_id, asset_code) VALUES (3, 'GC.10A/OM34/99')");
+
+        $this->assertSame(8, nextAssetCodeSequence($this->pdo, 'GC.7B', 'OM 34'));
+        $this->assertSame('GC.7B/OM34/8', generateAssetCode($this->pdo, 'GC.7B', 'OM34'));
+        $this->assertSame('GC.7B/OM34/10', generateAssetCode($this->pdo, 'GC.7B', 'OM 34', 2));
+        $this->assertSame('GC.7B/OM3/41', generateAssetCode($this->pdo, 'GC.7B', 'OM 3'));
+    }
+
+    public function testRegisterAssetClonesCatalogueItemAndAssignsConsecutiveCodes(): void
+    {
+        $this->pdo->exec("INSERT INTO inv_items (item_code, item_name, manufacturer, uom_id, item_status, item_domain, asset_type_id)
+                          VALUES ('ITM-001', 'DELL LAPTOP', 'Dell', 1, 'ACTIVE', 'ASSET', 6)");
+        $catalogueId = (int) $this->pdo->lastInsertId();
+
+        $base = [
+            'location_code' => 'GC.7B', 'type_code' => 'OM 34', 'asset_item_type_id' => 34,
+            'acquired_date' => '2026-12-10', 'purchase_cost' => 1500.5, 'condition' => 'New',
+            'asset_status' => 'Active', 'custodian' => 'IT Unit', 'location_id' => 3, 'grn_id' => 9, 'grn_item_id' => 21,
+        ];
+
+        [$id1, $code1] = registerAssetFromGrnLine($this->pdo, $catalogueId, $base + ['asset_code' => 'GC.7B/OM34/5', 'serial_number' => 'SN-1'], 1);
+        [$id2, $code2] = registerAssetFromGrnLine($this->pdo, $catalogueId, $base, 1);
+        // A user-supplied code that is already taken falls back to the next free one
+        [, $code3] = registerAssetFromGrnLine($this->pdo, $catalogueId, $base + ['asset_code' => 'GC.7B/OM34/5'], 1);
+
+        $this->assertSame('GC.7B/OM34/5', $code1);
+        $this->assertSame('GC.7B/OM34/6', $code2);
+        $this->assertSame('GC.7B/OM34/7', $code3);
+        $this->assertNotSame($id1, $id2);
+
+        $asset = $this->pdo->query("SELECT * FROM inv_items WHERE item_id = $id1")->fetch(PDO::FETCH_ASSOC);
+        $this->assertSame('GC.7B/OM34/5', $asset['item_code']);
+        $this->assertSame('DELL LAPTOP', $asset['item_name']);
+        $this->assertSame('Dell', $asset['manufacturer']);
+        $this->assertSame('ASSET', $asset['item_domain']);
+        $this->assertSame(6, (int) $asset['asset_type_id']);
+        $this->assertSame(34, (int) $asset['asset_item_type_id']);
+
+        $detail = $this->pdo->query("SELECT * FROM inv_asset_details WHERE item_id = $id1")->fetch(PDO::FETCH_ASSOC);
+        $this->assertSame('SN-1', $detail['serial_number']);
+        $this->assertSame('2026-12-10', $detail['acquired_date']);
+        $this->assertEquals(1500.5, (float) $detail['purchase_cost']);
+        $this->assertSame('IT Unit', $detail['custodian_name']);
+        $this->assertSame(9, (int) $detail['grn_id']);
+        $this->assertSame(21, (int) $detail['grn_item_id']);
+        $this->assertSame($catalogueId, (int) $detail['source_item_id']);
+    }
+
+    public function testRegisterAssetWithoutCatalogueItemUsesLineDescription(): void
+    {
+        [$id, $code] = registerAssetFromGrnLine($this->pdo, null, [
+            'location_code' => 'GC.10A', 'type_code' => 'OF 12', 'asset_item_type_id' => 12,
+            'item_name' => 'Executive Desk', 'acquired_date' => '2026-12-10',
+        ], 1);
+
+        $this->assertSame('GC.10A/OF12/1', $code);
+        $row = $this->pdo->query("SELECT item_name, uom_id, item_domain FROM inv_items WHERE item_id = $id")->fetch(PDO::FETCH_ASSOC);
+        $this->assertSame('Executive Desk', $row['item_name']);
+        $this->assertSame(1, (int) $row['uom_id']);
+        $this->assertSame('ASSET', $row['item_domain']);
+    }
+
+    public function testClassificationFilterUsesTypeOverrideThenGroupDefault(): void
+    {
+        $this->pdo->exec("CREATE TABLE inv_asset_item_type_groups (group_id INTEGER PRIMARY KEY, group_code TEXT, group_name TEXT, sort_order INTEGER, is_active INTEGER DEFAULT 1, asset_type_id INTEGER NULL)");
+        $this->pdo->exec("CREATE TABLE inv_asset_item_types (item_type_id INTEGER PRIMARY KEY, group_id INTEGER, type_code TEXT, type_name TEXT, description TEXT, sort_order INTEGER, is_active INTEGER DEFAULT 1, asset_type_id INTEGER NULL)");
+        $this->pdo->exec("INSERT INTO inv_asset_item_type_groups VALUES (1, 'OM', 'Office Machines', 1, 1, 6), (2, 'OF', 'Office Furniture', 2, 1, 5)");
+        $this->pdo->exec("INSERT INTO inv_asset_item_types VALUES
+            (1, 1, 'OM 34', 'LAPTOP', NULL, 34, 1, NULL),
+            (2, 1, 'OM 40', 'FRIDGE', NULL, 40, 1, 4),
+            (3, 2, 'OF 1',  'DESK',   NULL, 1,  1, NULL)");
+
+        $codes = static fn(array $rows) => array_column($rows, 'type_code');
+
+        $this->assertSame(['OM 34'], $codes(getAssetItemTypesForClassification($this->pdo, 6)));
+        $this->assertSame(['OM 40'], $codes(getAssetItemTypesForClassification($this->pdo, 4)));
+        $this->assertSame(['OF 1'],  $codes(getAssetItemTypesForClassification($this->pdo, 5)));
+        $this->assertCount(3, getAssetItemTypesForClassification($this->pdo, null));
+    }
+}

@@ -46,6 +46,20 @@ if (!aitTableExists($pdo)) {
 $errors   = [];
 $success  = '';
 
+/* Classification mapping columns (migration 2026_12_10) */
+$hasClassificationColumns = (function (PDO $pdo): bool {
+    try {
+        $s = $pdo->prepare("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'inv_asset_item_types' AND COLUMN_NAME = 'asset_type_id'");
+        $s->execute();
+        return (int) $s->fetchColumn() > 0;
+    } catch (Throwable $e) {
+        return false;
+    }
+})($pdo);
+$assetClassifications = $hasClassificationColumns ? getAssetTypes($pdo) : [];
+$classificationById   = [];
+foreach ($assetClassifications as $ac) $classificationById[(int) $ac['asset_type_id']] = $ac;
+
 /* ── POST handling ──────────────────────────────────────────────────────── */
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $action = $_POST['action'] ?? '';
@@ -54,6 +68,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($action === 'add_type') {
         $groupId  = (int) ($_POST['group_id'] ?? 0);
         $typeName = trim($_POST['type_name'] ?? '');
+        $typeClassId = !empty($_POST['asset_type_id']) ? (int) $_POST['asset_type_id'] : null;
 
         if ($groupId <= 0) {
             $errors[] = 'Please select a group.';
@@ -97,11 +112,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $dupChk->execute([$newCode]);
                 }
 
-                $ins = $pdo->prepare(
-                    "INSERT INTO inv_asset_item_types (group_id, type_code, type_name, sort_order)
-                     VALUES (?, ?, ?, ?)"
-                );
-                $ins->execute([$groupId, $newCode, strtoupper($typeName), $nextNum]);
+                if ($hasClassificationColumns) {
+                    if ($typeClassId !== null && !isset($classificationById[$typeClassId])) throw new Exception('Invalid asset classification.');
+                    $ins = $pdo->prepare(
+                        "INSERT INTO inv_asset_item_types (group_id, type_code, type_name, sort_order, asset_type_id)
+                         VALUES (?, ?, ?, ?, ?)"
+                    );
+                    $ins->execute([$groupId, $newCode, strtoupper($typeName), $nextNum, $typeClassId]);
+                } else {
+                    $ins = $pdo->prepare(
+                        "INSERT INTO inv_asset_item_types (group_id, type_code, type_name, sort_order)
+                         VALUES (?, ?, ?, ?)"
+                    );
+                    $ins->execute([$groupId, $newCode, strtoupper($typeName), $nextNum]);
+                }
                 $pdo->commit();
                 $success = "Added <strong>" . htmlspecialchars($newCode) . " — " . htmlspecialchars(strtoupper($typeName)) . "</strong>.";
             } catch (Exception $e) {
@@ -116,6 +140,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $groupCode = strtoupper(trim($_POST['group_code'] ?? ''));
         $groupName = trim($_POST['group_name'] ?? '');
         $groupDesc = trim($_POST['group_description'] ?? '');
+        $groupClassId = !empty($_POST['asset_type_id']) ? (int) $_POST['asset_type_id'] : null;
 
         if ($groupCode === '') {
             $errors[] = 'Group code is required.';
@@ -132,11 +157,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 } else {
                     $pdo->beginTransaction();
                     $maxOrd = nextSortOrderValue($pdo, 'inv_asset_item_type_groups', 'group_id');
-                    $ins = $pdo->prepare(
-                        "INSERT INTO inv_asset_item_type_groups (group_code, group_name, description, sort_order)
-                         VALUES (?, ?, ?, ?)"
-                    );
-                    $ins->execute([$groupCode, $groupName, $groupDesc ?: null, $maxOrd]);
+                    if ($hasClassificationColumns) {
+                        if ($groupClassId !== null && !isset($classificationById[$groupClassId])) throw new Exception('Invalid asset classification.');
+                        $ins = $pdo->prepare(
+                            "INSERT INTO inv_asset_item_type_groups (group_code, group_name, description, sort_order, asset_type_id)
+                             VALUES (?, ?, ?, ?, ?)"
+                        );
+                        $ins->execute([$groupCode, $groupName, $groupDesc ?: null, $maxOrd, $groupClassId]);
+                    } else {
+                        $ins = $pdo->prepare(
+                            "INSERT INTO inv_asset_item_type_groups (group_code, group_name, description, sort_order)
+                             VALUES (?, ?, ?, ?)"
+                        );
+                        $ins->execute([$groupCode, $groupName, $groupDesc ?: null, $maxOrd]);
+                    }
                     $pdo->commit();
                     $success = "Group <strong>" . htmlspecialchars($groupCode) . " — " . htmlspecialchars($groupName) . "</strong> created.";
                 }
@@ -146,6 +180,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
                 $errors[] = 'Error: ' . $e->getMessage();
             }
+        }
+    }
+
+    /* Set classification on a type (NULL = inherit from group) */
+    if ($action === 'set_type_class' && $hasClassificationColumns) {
+        $typeId  = (int) ($_POST['item_type_id'] ?? 0);
+        $classId = !empty($_POST['asset_type_id']) ? (int) $_POST['asset_type_id'] : null;
+        if ($classId !== null && !isset($classificationById[$classId])) {
+            $errors[] = 'Invalid asset classification.';
+        } elseif ($typeId > 0) {
+            $pdo->prepare("UPDATE inv_asset_item_types SET asset_type_id = ? WHERE item_type_id = ?")->execute([$classId, $typeId]);
+            logInventoryAudit($pdo, 'inv_asset_item_types', $typeId, 'CLASSIFICATION_SET', $classId ? $classificationById[$classId]['type_name'] : 'Inherit from group');
+            $success = 'Classification updated.';
+        }
+    }
+
+    /* Set default classification on a group */
+    if ($action === 'set_group_class' && $hasClassificationColumns) {
+        $groupId = (int) ($_POST['group_id'] ?? 0);
+        $classId = !empty($_POST['asset_type_id']) ? (int) $_POST['asset_type_id'] : null;
+        if ($classId !== null && !isset($classificationById[$classId])) {
+            $errors[] = 'Invalid asset classification.';
+        } elseif ($groupId > 0) {
+            $pdo->prepare("UPDATE inv_asset_item_type_groups SET asset_type_id = ? WHERE group_id = ?")->execute([$classId, $groupId]);
+            logInventoryAudit($pdo, 'inv_asset_item_type_groups', $groupId, 'CLASSIFICATION_SET', $classId ? $classificationById[$classId]['type_name'] : 'None');
+            $success = 'Group classification updated.';
         }
     }
 
@@ -250,13 +310,28 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                         <span class="badge bg-warning text-dark ms-2">Inactive</span>
                     <?php endif; ?>
                 </span>
-                <form method="post" class="d-inline">
-                    <input type="hidden" name="action" value="toggle_group">
-                    <input type="hidden" name="group_id" value="<?= $group['group_id'] ?>">
-                    <button type="submit" class="btn btn-sm btn-outline-light">
-                        <?= $group['is_active'] ? '<i class="bi bi-toggle-on"></i> Deactivate' : '<i class="bi bi-toggle-off"></i> Activate' ?>
-                    </button>
-                </form>
+                <div class="d-flex align-items-center gap-2">
+                    <?php if ($hasClassificationColumns): ?>
+                    <form method="post" class="d-flex align-items-center gap-1">
+                        <input type="hidden" name="action" value="set_group_class">
+                        <input type="hidden" name="group_id" value="<?= $group['group_id'] ?>">
+                        <label class="small mb-0 text-nowrap">Default classification:</label>
+                        <select name="asset_type_id" class="form-select form-select-sm" style="width:auto" onchange="this.form.submit()">
+                            <option value="">— None —</option>
+                            <?php foreach ($assetClassifications as $ac): ?>
+                            <option value="<?= (int) $ac['asset_type_id'] ?>" <?= (int) ($group['asset_type_id'] ?? 0) === (int) $ac['asset_type_id'] ? 'selected' : '' ?>><?= htmlspecialchars($ac['type_name']) ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </form>
+                    <?php endif; ?>
+                    <form method="post" class="d-inline">
+                        <input type="hidden" name="action" value="toggle_group">
+                        <input type="hidden" name="group_id" value="<?= $group['group_id'] ?>">
+                        <button type="submit" class="btn btn-sm btn-outline-light">
+                            <?= $group['is_active'] ? '<i class="bi bi-toggle-on"></i> Deactivate' : '<i class="bi bi-toggle-off"></i> Activate' ?>
+                        </button>
+                    </form>
+                </div>
             </div>
             <?php if ($group['description']): ?>
             <div class="card-body py-2 text-muted small border-bottom">
@@ -274,6 +349,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                             <tr>
                                 <th style="width:120px">Code</th>
                                 <th>Type Name</th>
+                                <?php if ($hasClassificationColumns): ?><th style="width:280px">Asset Classification</th><?php endif; ?>
                                 <th style="width:100px" class="text-center">Status</th>
                                 <th style="width:100px" class="text-end">Action</th>
                             </tr>
@@ -283,6 +359,20 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                             <tr class="<?= $t['is_active'] ? '' : 'text-muted' ?>">
                                 <td><code><?= htmlspecialchars($t['type_code']) ?></code></td>
                                 <td><?= htmlspecialchars($t['type_name']) ?></td>
+                                <?php if ($hasClassificationColumns): ?>
+                                <td>
+                                    <form method="post" class="d-flex gap-1 align-items-center">
+                                        <input type="hidden" name="action" value="set_type_class">
+                                        <input type="hidden" name="item_type_id" value="<?= $t['item_type_id'] ?>">
+                                        <select name="asset_type_id" class="form-select form-select-sm" onchange="this.form.submit()">
+                                            <option value="">— Inherit group<?= !empty($group['asset_type_id']) && isset($classificationById[(int) $group['asset_type_id']]) ? ' (' . htmlspecialchars($classificationById[(int) $group['asset_type_id']]['type_name']) . ')' : '' ?> —</option>
+                                            <?php foreach ($assetClassifications as $ac): ?>
+                                            <option value="<?= (int) $ac['asset_type_id'] ?>" <?= (int) ($t['own_asset_type_id'] ?? 0) === (int) $ac['asset_type_id'] ? 'selected' : '' ?>><?= htmlspecialchars($ac['type_name']) ?></option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                    </form>
+                                </td>
+                                <?php endif; ?>
                                 <td class="text-center">
                                     <?php if ($t['is_active']): ?>
                                         <span class="badge bg-success">Active</span>
@@ -342,6 +432,18 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                            required>
                     <div class="form-text">The code will be auto-generated based on the group (e.g. OF 61).</div>
                 </div>
+                <?php if ($hasClassificationColumns): ?>
+                <div class="mb-3">
+                    <label class="form-label fw-semibold">Asset Classification</label>
+                    <select name="asset_type_id" class="form-select">
+                        <option value="">— Inherit from group —</option>
+                        <?php foreach ($assetClassifications as $ac): ?>
+                        <option value="<?= (int) $ac['asset_type_id'] ?>" <?= ($_POST['asset_type_id'] ?? '') == $ac['asset_type_id'] && !empty($errors) ? 'selected' : '' ?>><?= htmlspecialchars($ac['type_name']) ?></option>
+                        <?php endforeach; ?>
+                    </select>
+                    <div class="form-text">Used to filter item types by classification when adding items / receiving goods.</div>
+                </div>
+                <?php endif; ?>
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
@@ -381,6 +483,17 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                     <textarea name="group_description" class="form-control" rows="2"
                               placeholder="Optional description of this group"><?= htmlspecialchars($_POST['group_description'] ?? '') ?></textarea>
                 </div>
+                <?php if ($hasClassificationColumns): ?>
+                <div class="mb-3">
+                    <label class="form-label fw-semibold">Default Asset Classification</label>
+                    <select name="asset_type_id" class="form-select">
+                        <option value="">— None —</option>
+                        <?php foreach ($assetClassifications as $ac): ?>
+                        <option value="<?= (int) $ac['asset_type_id'] ?>"><?= htmlspecialchars($ac['type_name']) ?></option>
+                        <?php endforeach; ?>
+                    </select>
+                </div>
+                <?php endif; ?>
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>

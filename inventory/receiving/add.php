@@ -1,13 +1,29 @@
 <?php
+/**
+ * inventory/receiving/add.php
+ *
+ * Create / edit a Goods Received Note.
+ *
+ * When the GRN originated from a Purchase Order (po/receive_to_inventory.php)
+ * the header is pre-filled from the procurement request, RFQ and awarded
+ * vendor, and each PO line is pre-filled with any asset classification /
+ * asset item type that Property Management tagged on the request item.
+ *
+ * Each received line can be registered in the Asset Register. Asset codes are
+ * generated as LOCATION/TYPE/SEQ (e.g. GC.7B/OM34/3) where SEQ is the next
+ * sequence for that location + asset item type.
+ */
 $REQUIRE_PERMISSION = 'receive_goods';
 require_once $_SERVER['DOCUMENT_ROOT'] . '/config/page_guard.php';
 require_once $_SERVER['DOCUMENT_ROOT'] . '/config/db.php';
+require_once $_SERVER['DOCUMENT_ROOT'] . '/config/helper.php';
 require_once __DIR__ . '/../check_setup.php';
 
-$editId = (int) ($_GET['id'] ?? 0);
-$isEdit = $editId > 0;
-$grn = null;
+$editId   = (int) ($_GET['id'] ?? 0);
+$isEdit   = $editId > 0;
+$grn      = null;
 $grnItems = [];
+$procurementContext = null;
 
 if ($isEdit) {
     $grn = $pdo->prepare("SELECT * FROM inv_goods_received WHERE grn_id = ?");
@@ -17,17 +33,77 @@ if ($isEdit) {
         pop("Cannot edit completed/cancelled GRN.", "/inventory/receiving/list.php", 1800, 'warning');
         exit;
     }
-    $gi = $pdo->prepare("SELECT * FROM inv_grn_items WHERE grn_id = ?");
+    $gi = $pdo->prepare("SELECT * FROM inv_grn_items WHERE grn_id = ? ORDER BY grn_item_id");
     $gi->execute([$editId]);
     $grnItems = $gi->fetchAll(PDO::FETCH_ASSOC);
+
+    // Procurement context (request / RFQ / vendor) for PO-originated GRNs
+    if (!empty($grn['procurement_po_id'])) {
+        try {
+            $pc = $pdo->prepare("
+                SELECT po.po_number, po.po_total, pr.request_id, pr.request_number, pr.description AS request_description,
+                       b.branch_name, r.rfq_number, r.rfq_id
+                FROM purchase_orders po
+                LEFT JOIN commitments c           ON c.commitment_id = po.commitment_id
+                LEFT JOIN procurement_requests pr ON pr.request_id = c.request_id
+                LEFT JOIN branches b              ON b.branch_id = pr.branch_id
+                LEFT JOIN rfqs r                  ON r.rfq_id = COALESCE(c.rfq_id, (SELECT MAX(rfq_id) FROM rfqs WHERE request_id = c.request_id))
+                WHERE po.po_id = ?
+            ");
+            $pc->execute([(int) $grn['procurement_po_id']]);
+            $procurementContext = $pc->fetch(PDO::FETCH_ASSOC) ?: null;
+        } catch (Throwable $e) {
+            $procurementContext = null;
+        }
+    }
 }
 
-/* Items list for selection */
-$items = $pdo->query("SELECT item_id, item_code, item_name FROM inv_items WHERE item_status='ACTIVE' ORDER BY item_name")->fetchAll(PDO::FETCH_ASSOC);
-$locations = $pdo->query("SELECT location_id, location_code, site_name FROM inv_locations WHERE is_active=1 ORDER BY site_name, location_code")->fetchAll(PDO::FETCH_ASSOC);
+/* Lookups */
+$items = $pdo->query("
+    SELECT item_id, item_code, item_name, item_domain, asset_type_id, asset_item_type_id
+    FROM inv_items WHERE item_status='ACTIVE' ORDER BY item_name
+")->fetchAll(PDO::FETCH_ASSOC);
+$locations = $pdo->query("
+    SELECT location_id, location_code, COALESCE(site_name, site_campus) AS site_name, building, floor, room_storage_area
+    FROM inv_locations WHERE is_active=1 ORDER BY site_name, location_code
+")->fetchAll(PDO::FETCH_ASSOC);
+$locationsById = [];
+foreach ($locations as $l) $locationsById[(int) $l['location_id']] = $l;
+
+$assetTypes     = getAssetTypes($pdo);
+$assetItemTypes = getAssetItemTypes($pdo);
+$assetItemTypesById = [];
+foreach ($assetItemTypes as $t) $assetItemTypesById[(int) $t['item_type_id']] = $t;
+
+$jobTitlesForCustodian = [];
+try {
+    $jobTitlesForCustodian = $pdo->query("SELECT title_name FROM job_titles WHERE is_active = 1 ORDER BY sort_order, title_name")->fetchAll(PDO::FETCH_COLUMN);
+} catch (Throwable $e) { /* optional table */ }
+if (empty($jobTitlesForCustodian)) {
+    $jobTitlesForCustodian = $pdo->query("SELECT name FROM roles ORDER BY name")->fetchAll(PDO::FETCH_COLUMN);
+}
+
+/* Admin-configured mandatory Asset Register fields */
+$arFieldRequired = [];
+foreach (['ar_require_condition','ar_require_status','ar_require_custodian','ar_require_location','ar_require_purchase_cost'] as $arKey) {
+    try {
+        $s = $pdo->prepare("SELECT config_value FROM system_config WHERE config_key = ?");
+        $s->execute([$arKey]);
+        $val = $s->fetchColumn();
+        $arFieldRequired[$arKey] = $val !== false ? (bool) (int) $val : true;
+    } catch (Throwable $e) {
+        $arFieldRequired[$arKey] = true;
+    }
+}
+
+$conditionOptions = ['New','Good','Fair','Poor','Damaged'];
+$statusOptions    = ['Active','In Use','In Storage','Under Repair','Not in Service'];
+$warrantyStatuses = ['Active','Expired','Void','Pending','Unknown'];
+$defaultCustodianRole = 'Property Management Officer';
 
 /* Handle POST */
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    requireCsrfToken($isEdit ? "/inventory/receiving/add.php?id=$editId" : "/inventory/receiving/add.php");
     try {
         $pdo->beginTransaction();
 
@@ -44,22 +120,92 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $fairValueAssessor = trim($_POST['fair_value_assessor'] ?? '') ?: null;
         $notes          = trim($_POST['notes'] ?? '');
         $statusAction   = $_POST['status_action'] ?? 'DRAFT';
+        if (!in_array($statusAction, ['DRAFT','INSPECTION','COMPLETED'], true)) $statusAction = 'DRAFT';
+        $completing     = $statusAction === 'COMPLETED';
 
         if (empty($supplierName)) throw new Exception("Supplier name is required.");
-        if ($locationId <= 0) throw new Exception("Receiving location is required.");
+        if ($locationId <= 0 || !isset($locationsById[$locationId])) throw new Exception("Receiving location is required.");
+        $receivingLocation = $locationsById[$locationId];
 
-        $itemIds   = $_POST['item_id']   ?? [];
-        $qtys      = $_POST['qty_received'] ?? [];
-        $lots      = $_POST['lot_number'] ?? [];
-        $batches   = $_POST['batch_number'] ?? [];
-        $serials   = $_POST['serial_number'] ?? [];
-        $expiries  = $_POST['expiry_date'] ?? [];
-        $unitCosts = $_POST['unit_cost'] ?? [];
-        $conditions = $_POST['condition_on_receipt'] ?? [];
+        $rows = $_POST['line'] ?? [];
+        if (!is_array($rows)) $rows = [];
 
-        if (empty($itemIds) || count(array_filter($itemIds)) === 0) {
-            throw new Exception("At least one item must be added.");
+        // Normalise and validate lines
+        $lines = [];
+        foreach ($rows as $row) {
+            if (!is_array($row)) continue;
+            $qr = (float) ($row['qty_received'] ?? 0);
+            $iid = (int) ($row['item_id'] ?? 0);
+            $desc = trim((string) ($row['line_description'] ?? ''));
+            if ($qr <= 0 && $iid <= 0 && $desc === '') continue; // blank row
+
+            $cond = in_array($row['condition_on_receipt'] ?? '', ['GOOD','DAMAGED','QUARANTINE','REJECTED'], true) ? $row['condition_on_receipt'] : 'GOOD';
+            $isAsset = !empty($row['register_as_asset']) ? 1 : 0;
+            $assetTypeId     = !empty($row['asset_type_id']) ? (int) $row['asset_type_id'] : null;
+            $assetItemTypeId = !empty($row['asset_item_type_id']) ? (int) $row['asset_item_type_id'] : null;
+            $arLocationId    = !empty($row['ar_location_id']) ? (int) $row['ar_location_id'] : $locationId;
+
+            if ($assetItemTypeId !== null && !isset($assetItemTypesById[$assetItemTypeId])) {
+                throw new Exception("Invalid asset item type selected on line '" . ($desc ?: "#$iid") . "'.");
+            }
+            if ($assetItemTypeId !== null && $assetTypeId === null) {
+                $assetTypeId = $assetItemTypesById[$assetItemTypeId]['asset_type_id'] ? (int) $assetItemTypesById[$assetItemTypeId]['asset_type_id'] : null;
+            }
+
+            $label = $desc !== '' ? $desc : ('item #' . $iid);
+
+            if ($qr <= 0) throw new Exception("Quantity received must be greater than zero for '$label'.");
+            if ($completing && $iid <= 0 && !$isAsset) {
+                throw new Exception("Select an inventory item for '$label' (or mark it to be registered as an asset) before completing the GRN.");
+            }
+            if ($completing && $isAsset && $cond !== 'REJECTED') {
+                if ($assetItemTypeId === null) throw new Exception("Asset Item Type is required for '$label' to register it in the Asset Register.");
+                if ($arFieldRequired['ar_require_condition'] && trim($row['ar_condition'] ?? '') === '') throw new Exception("Asset Condition is required for '$label'.");
+                if ($arFieldRequired['ar_require_status'] && trim($row['ar_asset_status'] ?? '') === '') throw new Exception("Asset Status is required for '$label'.");
+                if ($arFieldRequired['ar_require_custodian'] && trim($row['ar_custodian'] ?? '') === '') throw new Exception("Custodian is required for '$label'.");
+                if ($arFieldRequired['ar_require_location'] && !isset($locationsById[$arLocationId])) throw new Exception("Asset location is required for '$label'.");
+                if ($arFieldRequired['ar_require_purchase_cost'] && (float) ($row['unit_cost'] ?? 0) <= 0) throw new Exception("Unit cost (purchase cost) is required for '$label'.");
+                if (floor($qr) != $qr) throw new Exception("Asset lines must have a whole-number quantity ('$label').");
+                if ($qr > 500) throw new Exception("Cannot register more than 500 assets from a single line ('$label').");
+            }
+
+            $lines[] = [
+                'item_id'          => $iid > 0 ? $iid : null,
+                'po_item_id'       => !empty($row['po_item_id']) ? (int) $row['po_item_id'] : null,
+                'request_item_id'  => !empty($row['request_item_id']) ? (int) $row['request_item_id'] : null,
+                'line_description' => $desc !== '' ? mb_substr($desc, 0, 255) : null,
+                'qty'              => $qr,
+                'qty_expected'     => isset($row['qty_expected']) && $row['qty_expected'] !== '' ? (float) $row['qty_expected'] : $qr,
+                'lot'              => trim($row['lot_number'] ?? '') ?: null,
+                'batch'            => trim($row['batch_number'] ?? '') ?: null,
+                'serial'           => trim($row['serial_number'] ?? '') ?: null,
+                'expiry'           => !empty($row['expiry_date']) ? $row['expiry_date'] : null,
+                'unit_cost'        => (float) ($row['unit_cost'] ?? 0),
+                'condition'        => $cond,
+                'register_as_asset'=> $isAsset,
+                'asset_type_id'    => $assetTypeId,
+                'asset_item_type_id' => $assetItemTypeId,
+                'asset_code'       => trim($row['asset_code'] ?? '') ?: null,
+                'ar_condition'     => trim($row['ar_condition'] ?? '') ?: null,
+                'ar_asset_status'  => trim($row['ar_asset_status'] ?? '') ?: null,
+                'ar_custodian'     => trim($row['ar_custodian'] ?? '') ?: null,
+                'ar_custodian_role'=> trim($row['ar_custodian_role'] ?? '') ?: null,
+                'ar_secondary_custodian' => trim($row['ar_secondary_custodian'] ?? '') ?: null,
+                'ar_site'          => trim($row['ar_site'] ?? '') ?: null,
+                'ar_building'      => trim($row['ar_building'] ?? '') ?: null,
+                'ar_floor_room'    => trim($row['ar_floor_room'] ?? '') ?: null,
+                'ar_address'       => trim($row['ar_address'] ?? '') ?: null,
+                'ar_location_id'   => isset($locationsById[$arLocationId]) ? $arLocationId : null,
+                'ar_warranty_provider'   => trim($row['ar_warranty_provider'] ?? '') ?: null,
+                'ar_warranty_start_date' => !empty($row['ar_warranty_start_date']) ? $row['ar_warranty_start_date'] : null,
+                'ar_warranty_end_date'   => !empty($row['ar_warranty_end_date']) ? $row['ar_warranty_end_date'] : null,
+                'ar_warranty_period'     => trim($row['ar_warranty_period'] ?? '') ?: null,
+                'ar_warranty_reference'  => trim($row['ar_warranty_reference'] ?? '') ?: null,
+                'ar_warranty_status'     => trim($row['ar_warranty_status'] ?? '') ?: null,
+            ];
         }
+
+        if (empty($lines)) throw new Exception("At least one item must be added.");
 
         if ($isEdit) {
             $pdo->prepare("UPDATE inv_goods_received SET
@@ -86,61 +232,306 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $receivedDate, $_SESSION['user_id'], $locationId, $donorInfo,
                     $isNonExchange, $isDonation, $acceptanceCert, $fairValueAssessor,
                     $notes, $statusAction]);
-            $grnId = $pdo->lastInsertId();
+            $grnId = (int) $pdo->lastInsertId();
         }
 
-        // Insert line items
         $insertItem = $pdo->prepare("INSERT INTO inv_grn_items
-            (grn_id, item_id, quantity_expected, quantity_received, quantity_accepted, quantity_rejected,
-             lot_number, batch_number, serial_number, expiry_date, unit_cost, condition_on_receipt)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)");
+            (grn_id, item_id, po_item_id, request_item_id, line_description,
+             quantity_expected, quantity_received, quantity_accepted, quantity_rejected,
+             lot_number, batch_number, serial_number, expiry_date, unit_cost, condition_on_receipt,
+             destination_location_id, register_as_asset, asset_type_id, asset_item_type_id, asset_code,
+             ar_condition, ar_asset_status, ar_custodian, ar_custodian_role, ar_secondary_custodian,
+             ar_site, ar_building, ar_floor_room, ar_address, ar_location_id,
+             ar_warranty_provider, ar_warranty_start_date, ar_warranty_end_date, ar_warranty_period,
+             ar_warranty_reference, ar_warranty_status)
+            VALUES (?,?,?,?,?, ?,?,?,?, ?,?,?,?,?,?, ?,?,?,?,?, ?,?,?,?,?, ?,?,?,?,?, ?,?,?,?,?,?)");
 
-        for ($i = 0; $i < count($itemIds); $i++) {
-            $iid = (int) ($itemIds[$i] ?? 0);
-            if ($iid <= 0) continue;
-            $qr = (float) ($qtys[$i] ?? 0);
-            if ($qr <= 0) continue;
-            $uc = (float) ($unitCosts[$i] ?? 0);
-            $cond = $conditions[$i] ?? 'GOOD';
-            $qa = $cond === 'GOOD' ? $qr : 0;
-            $qrej = $cond === 'REJECTED' ? $qr : 0;
-            $exp = !empty($expiries[$i]) ? $expiries[$i] : null;
-
+        $registeredCodes = [];
+        foreach ($lines as &$ln) {
+            $qa   = $ln['condition'] === 'GOOD' ? $ln['qty'] : 0;
+            $qrej = $ln['condition'] === 'REJECTED' ? $ln['qty'] : 0;
             $insertItem->execute([
-                $grnId, $iid, $qr, $qr, $qa, $qrej,
-                $lots[$i] ?? null, $batches[$i] ?? null, $serials[$i] ?? null,
-                $exp, $uc, $cond
+                $grnId, $ln['item_id'], $ln['po_item_id'], $ln['request_item_id'], $ln['line_description'],
+                $ln['qty_expected'], $ln['qty'], $qa, $qrej,
+                $ln['lot'], $ln['batch'], $ln['serial'], $ln['expiry'], $ln['unit_cost'], $ln['condition'],
+                $ln['ar_location_id'] ?? $locationId, $ln['register_as_asset'], $ln['asset_type_id'], $ln['asset_item_type_id'], $ln['asset_code'],
+                $ln['ar_condition'], $ln['ar_asset_status'], $ln['ar_custodian'], $ln['ar_custodian_role'], $ln['ar_secondary_custodian'],
+                $ln['ar_site'], $ln['ar_building'], $ln['ar_floor_room'], $ln['ar_address'], $ln['ar_location_id'],
+                $ln['ar_warranty_provider'], $ln['ar_warranty_start_date'], $ln['ar_warranty_end_date'], $ln['ar_warranty_period'],
+                $ln['ar_warranty_reference'], $ln['ar_warranty_status'],
             ]);
+            $ln['grn_item_id'] = (int) $pdo->lastInsertId();
         }
+        unset($ln);
 
-        // If completing, update stock levels
-        if ($statusAction === 'COMPLETED') {
-            foreach ($itemIds as $idx => $iid) {
-                $iid = (int) $iid;
-                if ($iid <= 0) continue;
-                $qr = (float) ($qtys[$idx] ?? 0);
-                $cond = $conditions[$idx] ?? 'GOOD';
-                if ($qr <= 0 || $cond === 'REJECTED') continue;
+        if ($completing) {
+            foreach ($lines as $ln) {
+                if ($ln['condition'] === 'REJECTED') continue;
 
-                InventoryService::updateStockLevel($pdo, $iid, $locationId, $qr, 'add');
-                InventoryService::recordTransaction($pdo, $iid, $locationId, 'RECEIPT', $qr, $grnId, 'inv_goods_received',
-                    "GRN receipt from $supplierName", $_SESSION['user_id'],
-                    $lots[$idx] ?? null, $batches[$idx] ?? null, $serials[$idx] ?? null,
-                    !empty($expiries[$idx]) ? $expiries[$idx] : null);
+                // Stock receipt against the catalogue item
+                if ($ln['item_id']) {
+                    InventoryService::updateStockLevel($pdo, $ln['item_id'], $locationId, $ln['qty'], 'add');
+                    InventoryService::recordTransaction($pdo, $ln['item_id'], $locationId, 'RECEIPT', $ln['qty'], $grnId, 'inv_goods_received',
+                        "GRN receipt from $supplierName", $_SESSION['user_id'],
+                        $ln['lot'], $ln['batch'], $ln['serial'], $ln['expiry']);
+                }
+
+                // Asset Register: one record per unit received
+                if ($ln['register_as_asset'] && $ln['asset_item_type_id']) {
+                    $stored = $pdo->prepare("SELECT * FROM inv_grn_items WHERE grn_item_id = ?");
+                    $stored->execute([$ln['grn_item_id']]);
+                    $storedLine = $stored->fetch(PDO::FETCH_ASSOC);
+                    $grnRow = [
+                        'grn_id' => $grnId, 'received_date' => $receivedDate, 'receiving_location_id' => $locationId,
+                        'supplier_name' => $supplierName, 'invoice_number' => $invoiceNo,
+                    ];
+                    foreach (registerGrnLineAssets($pdo, $grnRow, $storedLine, (int) $_SESSION['user_id']) as $code) {
+                        $registeredCodes[] = $code;
+                    }
+                }
             }
         }
 
-        logInventoryAudit($pdo, 'inv_goods_received', $grnId, $isEdit ? 'UPDATED' : 'CREATED', "GRN $statusAction");
+        $auditNote = "GRN $statusAction";
+        if ($registeredCodes) $auditNote .= '; assets registered: ' . implode(', ', array_slice($registeredCodes, 0, 20)) . (count($registeredCodes) > 20 ? '…' : '');
+        logInventoryAudit($pdo, 'inv_goods_received', $grnId, $isEdit ? 'UPDATED' : 'CREATED', $auditNote);
         $pdo->commit();
-        pop($isEdit ? "GRN updated." : "GRN created.", "/inventory/receiving/view.php?id=$grnId", 1800, 'success');
+
+        $msg = $isEdit ? "GRN updated." : "GRN created.";
+        if ($registeredCodes) $msg .= ' ' . count($registeredCodes) . ' asset(s) registered.';
+        pop($msg, "/inventory/receiving/view.php?id=$grnId", 1800, 'success');
         exit;
     } catch (Exception $e) {
-        $pdo->rollBack();
+        if ($pdo->inTransaction()) $pdo->rollBack();
         $error = extractDbMessage($e);
     }
 }
 
+/* Build line rows for rendering (existing GRN lines or one blank row) */
+$renderLines = [];
+if ($isEdit && !empty($grnItems)) {
+    foreach ($grnItems as $gi) $renderLines[] = $gi;
+}
+if (empty($renderLines)) $renderLines[] = [];
+
+$arCssReq = static fn(string $k) => !empty($arFieldRequired[$k]) ? ' ar-required' : '';
+$arStar   = static fn(string $k) => !empty($arFieldRequired[$k]) ? ' <span class="text-danger">*</span>' : '';
+
 require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
+
+/**
+ * Render one GRN line (main row + collapsible asset register row).
+ * $idx is '__IDX__' for the JS template.
+ */
+function renderGrnLine($idx, array $gi, array $ctx): void
+{
+    extract($ctx, EXTR_SKIP);
+    $n = "line[$idx]";
+    $isAsset = !empty($gi['register_as_asset']);
+    $hasItem = !empty($gi['item_id']);
+    ?>
+    <tr class="grn-line" data-idx="<?= $idx ?>">
+        <td style="min-width:260px">
+            <input type="hidden" name="<?= $n ?>[po_item_id]" value="<?= htmlspecialchars($gi['po_item_id'] ?? '') ?>">
+            <input type="hidden" name="<?= $n ?>[request_item_id]" value="<?= htmlspecialchars($gi['request_item_id'] ?? '') ?>">
+            <input type="hidden" name="<?= $n ?>[qty_expected]" value="<?= htmlspecialchars($gi['quantity_expected'] ?? '') ?>">
+            <select name="<?= $n ?>[item_id]" class="form-select form-select-sm item-select">
+                <option value="">-- Not in catalogue --</option>
+                <?php foreach ($items as $it): ?>
+                <option value="<?= $it['item_id'] ?>"
+                        data-domain="<?= htmlspecialchars($it['item_domain'] ?? '') ?>"
+                        data-asset-type-id="<?= (int) ($it['asset_type_id'] ?? 0) ?>"
+                        data-asset-item-type-id="<?= (int) ($it['asset_item_type_id'] ?? 0) ?>"
+                        <?= ($gi['item_id'] ?? '') == $it['item_id'] ? 'selected' : '' ?>>
+                    <?= htmlspecialchars($it['item_code'] . ' - ' . $it['item_name']) ?>
+                </option>
+                <?php endforeach; ?>
+            </select>
+            <input type="text" name="<?= $n ?>[line_description]" class="form-control form-control-sm mt-1"
+                   placeholder="Description (from PO / request)" value="<?= htmlspecialchars($gi['line_description'] ?? '') ?>">
+            <?php if (!$hasItem && !empty($gi['line_description'])): ?>
+            <small class="text-warning"><i class="bi bi-exclamation-triangle"></i> No catalogue match – select an item or register as asset</small>
+            <?php endif; ?>
+        </td>
+        <td><input type="text" name="<?= $n ?>[lot_number]" class="form-control form-control-sm" value="<?= htmlspecialchars($gi['lot_number'] ?? '') ?>"></td>
+        <td><input type="text" name="<?= $n ?>[batch_number]" class="form-control form-control-sm" value="<?= htmlspecialchars($gi['batch_number'] ?? '') ?>"></td>
+        <td><input type="text" name="<?= $n ?>[serial_number]" class="form-control form-control-sm" value="<?= htmlspecialchars($gi['serial_number'] ?? '') ?>"></td>
+        <td><input type="date" name="<?= $n ?>[expiry_date]" class="form-control form-control-sm" value="<?= htmlspecialchars($gi['expiry_date'] ?? '') ?>"></td>
+        <td>
+            <input type="number" step="0.01" min="0" name="<?= $n ?>[qty_received]" class="form-control form-control-sm text-end qty-input"
+                   value="<?= htmlspecialchars($gi['quantity_received'] ?? ($gi['quantity_expected'] ?? '')) ?>">
+            <?php if (isset($gi['quantity_expected']) && $gi['quantity_expected'] !== null && $gi['quantity_expected'] !== ''): ?>
+            <small class="text-muted">Expected: <?= htmlspecialchars((string) (float) $gi['quantity_expected']) ?></small>
+            <?php endif; ?>
+        </td>
+        <td><input type="number" step="0.01" min="0" name="<?= $n ?>[unit_cost]" class="form-control form-control-sm text-end unit-cost-input" value="<?= htmlspecialchars($gi['unit_cost'] ?? '') ?>"></td>
+        <td>
+            <select name="<?= $n ?>[condition_on_receipt]" class="form-select form-select-sm">
+                <?php foreach (['GOOD','DAMAGED','QUARANTINE','REJECTED'] as $c): ?>
+                <option value="<?= $c ?>" <?= ($gi['condition_on_receipt'] ?? 'GOOD') === $c ? 'selected' : '' ?>><?= $c ?></option>
+                <?php endforeach; ?>
+            </select>
+        </td>
+        <td class="text-center">
+            <div class="form-check form-switch d-inline-block">
+                <input class="form-check-input asset-toggle" type="checkbox" name="<?= $n ?>[register_as_asset]" value="1" <?= $isAsset ? 'checked' : '' ?> title="Register in Asset Register">
+            </div>
+        </td>
+        <td><button type="button" class="btn btn-sm btn-outline-danger" onclick="removeLine(this)"><i class="bi bi-trash"></i></button></td>
+    </tr>
+    <tr class="asset-row bg-light" data-idx="<?= $idx ?>" style="<?= $isAsset ? '' : 'display:none' ?>">
+        <td colspan="10">
+            <div class="border rounded p-3 bg-white">
+                <div class="fw-semibold mb-2 text-primary"><i class="bi bi-tag"></i> Asset Register Details</div>
+                <div class="row g-2">
+                    <div class="col-md-3">
+                        <label class="form-label small mb-0">Asset Classification</label>
+                        <select name="<?= $n ?>[asset_type_id]" class="form-select form-select-sm asset-class-select">
+                            <option value="">— All classifications —</option>
+                            <?php foreach ($assetTypes as $at): ?>
+                            <option value="<?= $at['asset_type_id'] ?>" <?= ($gi['asset_type_id'] ?? '') == $at['asset_type_id'] ? 'selected' : '' ?>><?= htmlspecialchars($at['type_name']) ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div class="col-md-3">
+                        <label class="form-label small mb-0">Asset Item Type <span class="text-danger">*</span></label>
+                        <select name="<?= $n ?>[asset_item_type_id]" class="form-select form-select-sm asset-type-select">
+                            <option value="">— Select —</option>
+                            <?php
+                            $curGroup = null;
+                            foreach ($assetItemTypes as $t):
+                                if ($curGroup !== $t['group_code']) {
+                                    if ($curGroup !== null) echo '</optgroup>';
+                                    $curGroup = $t['group_code'];
+                                    echo '<optgroup label="' . htmlspecialchars($t['group_code'] . ' – ' . $t['group_name']) . '">';
+                                }
+                            ?>
+                            <option value="<?= $t['item_type_id'] ?>"
+                                    data-type-code="<?= htmlspecialchars($t['type_code']) ?>"
+                                    data-asset-type-id="<?= (int) ($t['asset_type_id'] ?? 0) ?>"
+                                    <?= ($gi['asset_item_type_id'] ?? '') == $t['item_type_id'] ? 'selected' : '' ?>>
+                                <?= htmlspecialchars($t['type_code'] . ' – ' . $t['type_name']) ?>
+                            </option>
+                            <?php endforeach; if ($curGroup !== null) echo '</optgroup>'; ?>
+                        </select>
+                    </div>
+                    <div class="col-md-3">
+                        <label class="form-label small mb-0">Asset Location<?= $arStar('ar_require_location') ?></label>
+                        <select name="<?= $n ?>[ar_location_id]" class="form-select form-select-sm ar-location-select<?= $arCssReq('ar_require_location') ?>">
+                            <option value="">— Same as receiving location —</option>
+                            <?php foreach ($locations as $loc): ?>
+                            <option value="<?= $loc['location_id'] ?>" data-code="<?= htmlspecialchars($loc['location_code']) ?>"
+                                    data-site="<?= htmlspecialchars($loc['site_name'] ?? '') ?>" data-building="<?= htmlspecialchars($loc['building'] ?? '') ?>"
+                                    data-floor="<?= htmlspecialchars(trim(($loc['floor'] ?? '') . ' ' . ($loc['room_storage_area'] ?? ''))) ?>"
+                                    <?= ($gi['ar_location_id'] ?? '') == $loc['location_id'] ? 'selected' : '' ?>>
+                                <?= htmlspecialchars($loc['location_code'] . ' - ' . ($loc['site_name'] ?? '')) ?>
+                            </option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div class="col-md-3">
+                        <label class="form-label small mb-0">Asset Code <small class="text-muted">(auto: Location/Type/Seq)</small></label>
+                        <div class="input-group input-group-sm">
+                            <input type="text" name="<?= $n ?>[asset_code]" class="form-control asset-code-input font-monospace" placeholder="GC.7B/OM34/3" value="<?= htmlspecialchars($gi['asset_code'] ?? '') ?>">
+                            <button type="button" class="btn btn-outline-secondary regen-code" title="Regenerate"><i class="bi bi-arrow-repeat"></i></button>
+                        </div>
+                        <small class="text-muted asset-code-hint">Additional units receive the following sequence numbers.</small>
+                    </div>
+
+                    <div class="col-md-3">
+                        <label class="form-label small mb-0">Asset Condition<?= $arStar('ar_require_condition') ?></label>
+                        <select name="<?= $n ?>[ar_condition]" class="form-select form-select-sm<?= $arCssReq('ar_require_condition') ?>">
+                            <option value="">— Select —</option>
+                            <?php foreach ($conditionOptions as $c): ?>
+                            <option value="<?= $c ?>" <?= ($gi['ar_condition'] ?? 'New') === $c ? 'selected' : '' ?>><?= $c ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div class="col-md-3">
+                        <label class="form-label small mb-0">Asset Status<?= $arStar('ar_require_status') ?></label>
+                        <select name="<?= $n ?>[ar_asset_status]" class="form-select form-select-sm<?= $arCssReq('ar_require_status') ?>">
+                            <option value="">— Select —</option>
+                            <?php foreach ($statusOptions as $s): ?>
+                            <option value="<?= $s ?>" <?= ($gi['ar_asset_status'] ?? 'Active') === $s ? 'selected' : '' ?>><?= $s ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div class="col-md-3">
+                        <label class="form-label small mb-0">Custodian<?= $arStar('ar_require_custodian') ?></label>
+                        <input type="text" name="<?= $n ?>[ar_custodian]" class="form-control form-control-sm<?= $arCssReq('ar_require_custodian') ?>" placeholder="Person or department responsible" value="<?= htmlspecialchars($gi['ar_custodian'] ?? '') ?>">
+                    </div>
+                    <div class="col-md-3">
+                        <label class="form-label small mb-0">Custodian Role</label>
+                        <select name="<?= $n ?>[ar_custodian_role]" class="form-select form-select-sm">
+                            <option value="">— Select Role —</option>
+                            <?php $cr = $gi['ar_custodian_role'] ?? $defaultCustodianRole; foreach ($jobTitlesForCustodian as $jt): ?>
+                            <option value="<?= htmlspecialchars($jt) ?>" <?= $cr === $jt ? 'selected' : '' ?>><?= htmlspecialchars($jt) ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div class="col-md-3">
+                        <label class="form-label small mb-0">Secondary Custodian</label>
+                        <input type="text" name="<?= $n ?>[ar_secondary_custodian]" class="form-control form-control-sm" value="<?= htmlspecialchars($gi['ar_secondary_custodian'] ?? '') ?>">
+                    </div>
+                    <div class="col-md-3">
+                        <label class="form-label small mb-0">Site / Campus</label>
+                        <input type="text" name="<?= $n ?>[ar_site]" class="form-control form-control-sm ar-site" placeholder="Defaults from location" value="<?= htmlspecialchars($gi['ar_site'] ?? '') ?>">
+                    </div>
+                    <div class="col-md-3">
+                        <label class="form-label small mb-0">Building</label>
+                        <input type="text" name="<?= $n ?>[ar_building]" class="form-control form-control-sm ar-building" placeholder="Defaults from location" value="<?= htmlspecialchars($gi['ar_building'] ?? '') ?>">
+                    </div>
+                    <div class="col-md-3">
+                        <label class="form-label small mb-0">Floor / Room</label>
+                        <input type="text" name="<?= $n ?>[ar_floor_room]" class="form-control form-control-sm ar-floor" placeholder="Defaults from location" value="<?= htmlspecialchars($gi['ar_floor_room'] ?? '') ?>">
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label small mb-0">Address</label>
+                        <input type="text" name="<?= $n ?>[ar_address]" class="form-control form-control-sm" value="<?= htmlspecialchars($gi['ar_address'] ?? '') ?>">
+                    </div>
+
+                    <div class="col-12"><hr class="my-1"><small class="text-muted fw-semibold">Warranty</small></div>
+                    <div class="col-md-3">
+                        <label class="form-label small mb-0">Provider</label>
+                        <input type="text" name="<?= $n ?>[ar_warranty_provider]" class="form-control form-control-sm" placeholder="Defaults to supplier" value="<?= htmlspecialchars($gi['ar_warranty_provider'] ?? '') ?>">
+                    </div>
+                    <div class="col-md-2">
+                        <label class="form-label small mb-0">Start</label>
+                        <input type="date" name="<?= $n ?>[ar_warranty_start_date]" class="form-control form-control-sm" value="<?= htmlspecialchars($gi['ar_warranty_start_date'] ?? '') ?>">
+                    </div>
+                    <div class="col-md-2">
+                        <label class="form-label small mb-0">End</label>
+                        <input type="date" name="<?= $n ?>[ar_warranty_end_date]" class="form-control form-control-sm" value="<?= htmlspecialchars($gi['ar_warranty_end_date'] ?? '') ?>">
+                    </div>
+                    <div class="col-md-2">
+                        <label class="form-label small mb-0">Period</label>
+                        <input type="text" name="<?= $n ?>[ar_warranty_period]" class="form-control form-control-sm" placeholder="e.g. 12 months" value="<?= htmlspecialchars($gi['ar_warranty_period'] ?? '') ?>">
+                    </div>
+                    <div class="col-md-2">
+                        <label class="form-label small mb-0">Reference</label>
+                        <input type="text" name="<?= $n ?>[ar_warranty_reference]" class="form-control form-control-sm" placeholder="Defaults to invoice #" value="<?= htmlspecialchars($gi['ar_warranty_reference'] ?? '') ?>">
+                    </div>
+                    <div class="col-md-1">
+                        <label class="form-label small mb-0">Status</label>
+                        <select name="<?= $n ?>[ar_warranty_status]" class="form-select form-select-sm">
+                            <option value="">—</option>
+                            <?php foreach ($warrantyStatuses as $ws): ?>
+                            <option value="<?= $ws ?>" <?= ($gi['ar_warranty_status'] ?? '') === $ws ? 'selected' : '' ?>><?= $ws ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                </div>
+                <small class="text-muted d-block mt-2">
+                    Acquired date = received date; purchase cost = unit cost. One Asset Register record is created per unit received when the GRN is completed.
+                </small>
+            </div>
+        </td>
+    </tr>
+    <?php
+}
+
+$lineCtx = compact('items', 'assetTypes', 'assetItemTypes', 'locations', 'jobTitlesForCustodian',
+    'conditionOptions', 'statusOptions', 'warrantyStatuses', 'defaultCustodianRole', 'arCssReq', 'arStar');
 ?>
 
 <div class="d-flex justify-content-between align-items-center mb-4">
@@ -152,7 +543,28 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
 <div class="alert alert-danger"><?= htmlspecialchars($error) ?></div>
 <?php endif; ?>
 
+<?php if ($procurementContext): ?>
+<div class="alert alert-info d-flex flex-wrap gap-4 align-items-center">
+    <div><i class="bi bi-link-45deg"></i> <strong>Procurement source</strong></div>
+    <div>PO: <a href="/po/view.php?po_id=<?= (int) $grn['procurement_po_id'] ?>"><?= htmlspecialchars($procurementContext['po_number'] ?? '') ?></a></div>
+    <?php if (!empty($procurementContext['request_number'])): ?>
+    <div>Request: <a href="/procurement/view.php?id=<?= (int) $procurementContext['request_id'] ?>"><?= htmlspecialchars($procurementContext['request_number']) ?></a>
+        <?php if (!empty($procurementContext['branch_name'])): ?><span class="text-muted">(<?= htmlspecialchars($procurementContext['branch_name']) ?>)</span><?php endif; ?></div>
+    <?php endif; ?>
+    <?php if (!empty($procurementContext['rfq_number'])): ?>
+    <div>RFQ: <a href="/rfq/view.php?id=<?= (int) $procurementContext['rfq_id'] ?>"><?= htmlspecialchars($procurementContext['rfq_number']) ?></a></div>
+    <?php endif; ?>
+    <?php if (!empty($grn['supplier_name'])): ?>
+    <div>Awarded vendor: <strong><?= htmlspecialchars($grn['supplier_name']) ?></strong></div>
+    <?php endif; ?>
+    <?php if (!empty($procurementContext['request_description'])): ?>
+    <div class="w-100 small text-muted"><?= htmlspecialchars(mb_substr($procurementContext['request_description'], 0, 300)) ?></div>
+    <?php endif; ?>
+</div>
+<?php endif; ?>
+
 <form method="POST" id="grnForm">
+    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(ensureCsrfToken()) ?>">
     <div class="card border-0 shadow-sm mb-4">
         <div class="card-header bg-dark text-white"><i class="bi bi-info-circle"></i> GRN Details</div>
         <div class="card-body">
@@ -162,7 +574,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                     <input type="text" name="po_number" class="form-control" value="<?= htmlspecialchars($grn['po_reference'] ?? '') ?>">
                 </div>
                 <div class="col-md-4">
-                    <label class="form-label">Supplier Name <span class="text-danger">*</span></label>
+                    <label class="form-label">Supplier / Vendor Name <span class="text-danger">*</span></label>
                     <input type="text" name="supplier_name" class="form-control" required value="<?= htmlspecialchars($grn['supplier_name'] ?? '') ?>">
                 </div>
                 <div class="col-md-4">
@@ -179,11 +591,14 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                 </div>
                 <div class="col-md-4">
                     <label class="form-label">Receiving Location <span class="text-danger">*</span></label>
-                    <select name="receiving_location_id" class="form-select" required>
+                    <select name="receiving_location_id" id="receivingLocation" class="form-select" required>
                         <option value="">-- Select --</option>
                         <?php foreach ($locations as $loc): ?>
-                        <option value="<?= $loc['location_id'] ?>" <?= ($grn['receiving_location_id'] ?? '') == $loc['location_id'] ? 'selected' : '' ?>>
-                            <?= htmlspecialchars($loc['location_code'] . ' - ' . $loc['site_name']) ?>
+                        <option value="<?= $loc['location_id'] ?>" data-code="<?= htmlspecialchars($loc['location_code']) ?>"
+                                data-site="<?= htmlspecialchars($loc['site_name'] ?? '') ?>" data-building="<?= htmlspecialchars($loc['building'] ?? '') ?>"
+                                data-floor="<?= htmlspecialchars(trim(($loc['floor'] ?? '') . ' ' . ($loc['room_storage_area'] ?? ''))) ?>"
+                                <?= ($grn['receiving_location_id'] ?? '') == $loc['location_id'] ? 'selected' : '' ?>>
+                            <?= htmlspecialchars($loc['location_code'] . ' - ' . ($loc['site_name'] ?? '')) ?>
                         </option>
                         <?php endforeach; ?>
                     </select>
@@ -229,7 +644,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                 <table class="table table-bordered align-middle mb-0" id="itemsTable">
                     <thead class="table-dark">
                         <tr>
-                            <th>Item <span class="text-danger">*</span></th>
+                            <th>Item / Description</th>
                             <th>Lot #</th>
                             <th>Batch #</th>
                             <th>Serial #</th>
@@ -237,67 +652,18 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                             <th>Qty Received <span class="text-danger">*</span></th>
                             <th>Unit Cost</th>
                             <th>Condition</th>
+                            <th title="Register in Asset Register">Asset?</th>
                             <th></th>
                         </tr>
                     </thead>
                     <tbody id="itemsBody">
-                        <?php if ($isEdit && !empty($grnItems)): foreach ($grnItems as $idx => $gi): ?>
-                        <tr>
-                            <td>
-                                <select name="item_id[]" class="form-select form-select-sm" required>
-                                    <option value="">--</option>
-                                    <?php foreach ($items as $it): ?>
-                                    <option value="<?= $it['item_id'] ?>" <?= $gi['item_id'] == $it['item_id'] ? 'selected' : '' ?>>
-                                        <?= htmlspecialchars($it['item_code'] . ' - ' . $it['item_name']) ?>
-                                    </option>
-                                    <?php endforeach; ?>
-                                </select>
-                            </td>
-                            <td><input type="text" name="lot_number[]" class="form-control form-control-sm" value="<?= htmlspecialchars($gi['lot_number'] ?? '') ?>"></td>
-                            <td><input type="text" name="batch_number[]" class="form-control form-control-sm" value="<?= htmlspecialchars($gi['batch_number'] ?? '') ?>"></td>
-                            <td><input type="text" name="serial_number[]" class="form-control form-control-sm" value="<?= htmlspecialchars($gi['serial_number'] ?? '') ?>"></td>
-                            <td><input type="date" name="expiry_date[]" class="form-control form-control-sm" value="<?= $gi['expiry_date'] ?? '' ?>"></td>
-                            <td><input type="number" step="0.01" name="qty_received[]" class="form-control form-control-sm text-end" required value="<?= $gi['quantity_received'] ?>"></td>
-                            <td><input type="number" step="0.01" name="unit_cost[]" class="form-control form-control-sm text-end" value="<?= $gi['unit_cost'] ?? '' ?>"></td>
-                            <td>
-                                <select name="condition_on_receipt[]" class="form-select form-select-sm">
-                                    <?php foreach (['GOOD','DAMAGED','QUARANTINE','REJECTED'] as $c): ?>
-                                    <option value="<?= $c ?>" <?= ($gi['condition_on_receipt'] ?? '') === $c ? 'selected' : '' ?>><?= $c ?></option>
-                                    <?php endforeach; ?>
-                                </select>
-                            </td>
-                            <td><button type="button" class="btn btn-sm btn-outline-danger" onclick="this.closest('tr').remove()"><i class="bi bi-trash"></i></button></td>
-                        </tr>
-                        <?php endforeach; else: ?>
-                        <tr>
-                            <td>
-                                <select name="item_id[]" class="form-select form-select-sm" required>
-                                    <option value="">--</option>
-                                    <?php foreach ($items as $it): ?>
-                                    <option value="<?= $it['item_id'] ?>"><?= htmlspecialchars($it['item_code'] . ' - ' . $it['item_name']) ?></option>
-                                    <?php endforeach; ?>
-                                </select>
-                            </td>
-                            <td><input type="text" name="lot_number[]" class="form-control form-control-sm"></td>
-                            <td><input type="text" name="batch_number[]" class="form-control form-control-sm"></td>
-                            <td><input type="text" name="serial_number[]" class="form-control form-control-sm"></td>
-                            <td><input type="date" name="expiry_date[]" class="form-control form-control-sm"></td>
-                            <td><input type="number" step="0.01" name="qty_received[]" class="form-control form-control-sm text-end" required></td>
-                            <td><input type="number" step="0.01" name="unit_cost[]" class="form-control form-control-sm text-end"></td>
-                            <td>
-                                <select name="condition_on_receipt[]" class="form-select form-select-sm">
-                                    <option value="GOOD">GOOD</option>
-                                    <option value="DAMAGED">DAMAGED</option>
-                                    <option value="QUARANTINE">QUARANTINE</option>
-                                    <option value="REJECTED">REJECTED</option>
-                                </select>
-                            </td>
-                            <td><button type="button" class="btn btn-sm btn-outline-danger" onclick="this.closest('tr').remove()"><i class="bi bi-trash"></i></button></td>
-                        </tr>
-                        <?php endif; ?>
+                        <?php foreach ($renderLines as $idx => $gi) renderGrnLine($idx, $gi, $lineCtx); ?>
                     </tbody>
                 </table>
             </div>
+        </div>
+        <div class="card-footer small text-muted">
+            Toggle <strong>Asset?</strong> on a line to capture Asset Register details. Items without a catalogue match may still be received as assets.
         </div>
     </div>
 
@@ -308,19 +674,217 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
     </div>
 </form>
 
+<template id="lineTemplate">
+<?php renderGrnLine('__IDX__', [], $lineCtx); ?>
+</template>
+
 <script>
-function addRow() {
+(function () {
+    let nextIdx = <?= count($renderLines) ?>;
     const tbody = document.getElementById('itemsBody');
-    const row = tbody.querySelector('tr').cloneNode(true);
-    row.querySelectorAll('input').forEach(i => i.value = '');
-    row.querySelectorAll('select').forEach(s => s.selectedIndex = 0);
-    tbody.appendChild(row);
-}
-function toggleDonationFields() {
-    const show = document.getElementById('isDonation').checked;
-    document.querySelectorAll('.donation-fields').forEach(el => el.style.display = show ? '' : 'none');
-}
-document.addEventListener('DOMContentLoaded', toggleDonationFields);
+
+    function lineRows(el) {
+        const tr = el.closest('tr');
+        const idx = tr.dataset.idx;
+        return {
+            main: tbody.querySelector('tr.grn-line[data-idx="' + idx + '"]'),
+            asset: tbody.querySelector('tr.asset-row[data-idx="' + idx + '"]'),
+            idx: idx
+        };
+    }
+
+    window.addRow = function () {
+        const tpl = document.getElementById('lineTemplate').innerHTML.replace(/__IDX__/g, nextIdx++);
+        const wrap = document.createElement('table');
+        wrap.innerHTML = '<tbody>' + tpl + '</tbody>';
+        const frag = document.createDocumentFragment();
+        Array.from(wrap.querySelectorAll('tr')).forEach(tr => frag.appendChild(tr));
+        tbody.appendChild(frag);
+        bindAll();
+    };
+
+    window.removeLine = function (btn) {
+        const r = lineRows(btn);
+        if (tbody.querySelectorAll('tr.grn-line').length <= 1) {
+            r.main.querySelectorAll('input').forEach(i => i.value = '');
+            r.main.querySelectorAll('select').forEach(s => s.selectedIndex = 0);
+            return;
+        }
+        r.asset && r.asset.remove();
+        r.main.remove();
+    };
+
+    window.toggleDonationFields = function () {
+        const show = document.getElementById('isDonation').checked;
+        document.querySelectorAll('.donation-fields').forEach(el => el.style.display = show ? '' : 'none');
+    };
+
+    /* Filter asset item types by classification */
+    function filterTypes(assetRow) {
+        const cls = assetRow.querySelector('.asset-class-select');
+        const typeSel = assetRow.querySelector('.asset-type-select');
+        const clsId = cls.value;
+        let selectedStillVisible = false;
+        typeSel.querySelectorAll('option[value]').forEach(opt => {
+            if (!opt.value) return;
+            const show = !clsId || opt.dataset.assetTypeId === clsId;
+            opt.hidden = !show;
+            opt.disabled = !show;
+            if (opt.selected && show) selectedStillVisible = true;
+        });
+        if (!selectedStillVisible && typeSel.value) typeSel.value = '';
+        typeSel.querySelectorAll('optgroup').forEach(g => {
+            const anyVisible = Array.from(g.querySelectorAll('option')).some(o => !o.hidden);
+            g.hidden = !anyVisible;
+        });
+    }
+
+    function effectiveLocation(assetRow) {
+        const locSel = assetRow.querySelector('.ar-location-select');
+        let opt = locSel.selectedOptions[0];
+        if (!locSel.value) {
+            const rec = document.getElementById('receivingLocation');
+            opt = rec.selectedOptions[0];
+            return rec.value ? { id: rec.value, opt: opt } : null;
+        }
+        return { id: locSel.value, opt: opt };
+    }
+
+    /* Offset = number of asset units already queued in earlier rows for the same location+type */
+    function offsetFor(assetRow) {
+        const loc = effectiveLocation(assetRow);
+        const typeId = assetRow.querySelector('.asset-type-select').value;
+        if (!loc || !typeId) return 0;
+        let offset = 0;
+        for (const other of tbody.querySelectorAll('tr.asset-row')) {
+            if (other === assetRow) break;
+            if (other.style.display === 'none') continue;
+            const oLoc = effectiveLocation(other);
+            if (!oLoc || oLoc.id !== loc.id) continue;
+            if (other.querySelector('.asset-type-select').value !== typeId) continue;
+            const main = tbody.querySelector('tr.grn-line[data-idx="' + other.dataset.idx + '"]');
+            const qty = parseInt(main.querySelector('.qty-input').value || '0', 10);
+            offset += isNaN(qty) ? 0 : Math.max(qty, 0);
+        }
+        return offset;
+    }
+
+    function refreshCode(assetRow, force) {
+        const codeInput = assetRow.querySelector('.asset-code-input');
+        if (!force && codeInput.dataset.manual === '1' && codeInput.value) return;
+        const loc = effectiveLocation(assetRow);
+        const typeId = assetRow.querySelector('.asset-type-select').value;
+        if (!loc || !typeId) return;
+        const params = new URLSearchParams({ location_id: loc.id, asset_item_type_id: typeId, offset: offsetFor(assetRow) });
+        fetch('/inventory/receiving/next_asset_code.php?' + params.toString(), { credentials: 'same-origin' })
+            .then(r => r.json())
+            .then(j => {
+                if (j && j.asset_code) {
+                    codeInput.value = j.asset_code;
+                    codeInput.dataset.manual = '0';
+                }
+            })
+            .catch(() => {});
+    }
+
+    function applyLocationDefaults(assetRow) {
+        const loc = effectiveLocation(assetRow);
+        if (!loc || !loc.opt) return;
+        const set = (sel, val) => { const el = assetRow.querySelector(sel); if (el && !el.value) el.value = val || ''; };
+        set('.ar-site', loc.opt.dataset.site);
+        set('.ar-building', loc.opt.dataset.building);
+        set('.ar-floor', loc.opt.dataset.floor);
+    }
+
+    function refreshAllCodes() {
+        tbody.querySelectorAll('tr.asset-row').forEach(r => { if (r.style.display !== 'none') refreshCode(r, false); });
+    }
+
+    function bindRow(main) {
+        if (main.dataset.bound) return;
+        main.dataset.bound = '1';
+        const idx = main.dataset.idx;
+        const assetRow = tbody.querySelector('tr.asset-row[data-idx="' + idx + '"]');
+
+        main.querySelector('.asset-toggle').addEventListener('change', function () {
+            assetRow.style.display = this.checked ? '' : 'none';
+            if (this.checked) { applyLocationDefaults(assetRow); refreshCode(assetRow, false); }
+            refreshAllCodes();
+        });
+
+        main.querySelector('.item-select').addEventListener('change', function () {
+            const opt = this.selectedOptions[0];
+            if (!opt || !opt.value) return;
+            const domain = opt.dataset.domain;
+            const toggle = main.querySelector('.asset-toggle');
+            if ((domain === 'ASSET' || domain === 'BOTH') && !toggle.checked) {
+                toggle.checked = true;
+                assetRow.style.display = '';
+            }
+            const cls = assetRow.querySelector('.asset-class-select');
+            const typeSel = assetRow.querySelector('.asset-type-select');
+            if (opt.dataset.assetTypeId !== '0' && !cls.value) cls.value = opt.dataset.assetTypeId;
+            filterTypes(assetRow);
+            if (opt.dataset.assetItemTypeId !== '0' && !typeSel.value) typeSel.value = opt.dataset.assetItemTypeId;
+            if (toggle.checked) { applyLocationDefaults(assetRow); refreshCode(assetRow, false); }
+        });
+
+        main.querySelector('.qty-input').addEventListener('change', refreshAllCodes);
+
+        assetRow.querySelector('.asset-class-select').addEventListener('change', function () {
+            filterTypes(assetRow);
+            refreshCode(assetRow, true);
+        });
+        assetRow.querySelector('.asset-type-select').addEventListener('change', function () {
+            const opt = this.selectedOptions[0];
+            const cls = assetRow.querySelector('.asset-class-select');
+            if (opt && opt.dataset.assetTypeId !== '0' && !cls.value) { cls.value = opt.dataset.assetTypeId; filterTypes(assetRow); }
+            refreshCode(assetRow, true);
+            refreshAllCodes();
+        });
+        assetRow.querySelector('.ar-location-select').addEventListener('change', function () {
+            applyLocationDefaults(assetRow);
+            refreshCode(assetRow, true);
+            refreshAllCodes();
+        });
+        assetRow.querySelector('.regen-code').addEventListener('click', () => refreshCode(assetRow, true));
+        assetRow.querySelector('.asset-code-input').addEventListener('input', function () { this.dataset.manual = '1'; });
+
+        filterTypes(assetRow);
+    }
+
+    function bindAll() {
+        tbody.querySelectorAll('tr.grn-line').forEach(bindRow);
+    }
+
+    document.getElementById('receivingLocation').addEventListener('change', function () {
+        tbody.querySelectorAll('tr.asset-row').forEach(r => { if (r.style.display !== 'none') { applyLocationDefaults(r); refreshCode(r, true); } });
+    });
+
+    document.getElementById('grnForm').addEventListener('submit', function (e) {
+        const action = e.submitter ? e.submitter.value : 'DRAFT';
+        if (action !== 'COMPLETED') return;
+        let missing = null;
+        tbody.querySelectorAll('tr.asset-row').forEach(r => {
+            if (missing || r.style.display === 'none') return;
+            if (!r.querySelector('.asset-type-select').value) { missing = 'Asset Item Type'; return; }
+            r.querySelectorAll('.ar-required').forEach(f => { if (!missing && !f.value && !f.classList.contains('ar-location-select')) missing = f.previousElementSibling ? f.previousElementSibling.textContent.replace('*','').trim() : 'required field'; });
+        });
+        if (missing) {
+            e.preventDefault();
+            alert('Please complete the Asset Register field: ' + missing);
+        }
+    });
+
+    document.addEventListener('DOMContentLoaded', function () {
+        toggleDonationFields();
+        bindAll();
+        // Pre-fill codes for asset lines that do not yet have one
+        tbody.querySelectorAll('tr.asset-row').forEach(r => {
+            if (r.style.display !== 'none') { applyLocationDefaults(r); refreshCode(r, false); }
+        });
+    });
+})();
 </script>
 
 <?php require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/footer.php'; ?>

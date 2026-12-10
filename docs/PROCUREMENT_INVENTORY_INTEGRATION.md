@@ -104,24 +104,60 @@ Procurement officer processes the request normally
 3. The system:
    - Validates the PO exists and the inventory module is ready
    - Checks for an existing Draft GRN (redirects to it if found)
-   - Creates a new Draft GRN with:
-     - PO number as `po_reference`
-     - Vendor name as `supplier_name`
-     - All PO line items matched to inventory items (by keyword)
-     - Expected quantities from `po_items.qty`
-     - Unit costs from `po_items.unit_price`
-4. You are redirected to the GRN edit form. Verify and update:
-   - Received quantities
-   - Lot / batch / serial numbers
-   - Expiry dates
+   - Creates a new Draft GRN pre-populated from the PO, the originating
+     procurement request, the RFQ and the awarded vendor:
+     - PO number as `po_reference`, plus `procurement_request_id` / `rfq_id` links
+     - Supplier name, contact, email, phone and address from the awarded RFQ
+       quote's vendor (falls back to the PO vendor)
+     - **Every** PO line (`po_item_id`), matched to the procurement request line
+       (`request_item_id`) and, where possible, to an inventory item by keyword;
+       unmatched lines keep their description so they can still be received
+     - Expected quantities, unit costs and the asset classification / asset
+       item type tagged by the Property Management Officer during quote review
+4. You are redirected to the GRN form. Verify and update:
+   - Received / accepted quantities, lot / batch / serial numbers, expiry dates
    - Receiving location (defaults to the first active location)
-5. Set status to **RECEIVED** to update stock levels, or **DRAFT** to save for later.
+   - For each line flagged **Asset?**, the **Asset Register Details** sub-row:
+     classification, asset item type (filtered by classification), asset
+     location, auto-generated asset code, condition, status, custodian(s),
+     site / building / floor-room / address and warranty details
+5. Set status to **COMPLETED** to update stock levels and register the assets,
+   or **DRAFT** to save for later.
 
 ### Item matching
 
-The bridge matches PO line item descriptions to inventory items using a keyword search (first 3 words of the description against `inv_items.item_name`). If no match is found for a line, it is skipped in the GRN — you can add it manually.
+The bridge matches PO line item descriptions to inventory items using a keyword search (first 3 words of the description against `inv_items.item_name`). Lines with no match are still inserted (with `item_id = NULL` and `line_description`) so the receiving officer can pick the item or receive the line as an asset only.
 
 For reliable matching, ensure inventory item names reflect the standard descriptions used on POs.
+
+### Asset codes
+
+Asset codes are generated on the GRN form (and by `inventory/receiving/next_asset_code.php`)
+in the form **`LOCATION/TYPE/SEQ`**, e.g. `GC.7B/OM34/3`:
+
+| Segment | Source |
+|---------|--------|
+| `GC.7B` | `inv_locations.location_code` of the asset location |
+| `OM34`  | `inv_asset_item_types.type_code` with spaces removed |
+| `3`     | Next sequence for that location + type across `inv_asset_details.asset_code` and `inv_items.item_code` (`nextAssetCodeSequence()`) |
+
+When a GRN line is completed/accepted, `registerGrnLineAssets()` creates one
+asset record (`inv_items` + `inv_asset_details`) per accepted unit, each with
+its own consecutive code, linked back to the GRN via `grn_id` / `grn_item_id`.
+
+### Asset classification during quote review
+
+The **Property Management Officer** sees an *Asset Classification for Receiving*
+panel on the RFQ page (`rfq/view.php` → `rfq/set_asset_item_types.php`) where
+each request line can be tagged with an asset classification and item type.
+This is stored on `procurement_request_items` and pulled into the GRN; it does
+not participate in — or block — the quote review/approval workflow for other roles.
+
+Asset item types are mapped to classifications either per type or via a group
+default (**Inventory → Asset Item Types**), and the item/GRN forms filter the
+item-type list by the selected classification.
+
+Requires migration `migrations/2026_12_10_grn_asset_register_capture.sql`.
 
 ---
 
