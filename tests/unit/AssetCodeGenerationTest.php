@@ -122,6 +122,100 @@ final class AssetCodeGenerationTest extends PHPUnit\Framework\TestCase
         $this->assertSame('ASSET', $row['item_domain']);
     }
 
+    public function testLikeWildcardsInPrefixAreEscaped(): void
+    {
+        // A location code containing '_' must not match other single characters
+        $this->pdo->exec("INSERT INTO inv_asset_details (item_id, asset_code) VALUES (1, 'GCX7/OM34/9')");
+        $this->pdo->exec("INSERT INTO inv_asset_details (item_id, asset_code) VALUES (2, 'GC_7/OM34/2')");
+
+        $this->assertSame(3, nextAssetCodeSequence($this->pdo, 'GC_7', 'OM 34'));
+        $this->assertSame(10, nextAssetCodeSequence($this->pdo, 'GCX7', 'OM 34'));
+    }
+
+    public function testRegistrationRetriesWithFreshSequenceOnDuplicateKey(): void
+    {
+        // Simulate a concurrent registration committing the chosen code just
+        // before our insert runs, so the insert hits the unique key.
+        $this->pdo->setAttribute(PDO::ATTR_STATEMENT_CLASS, [RacingInsertStatement::class]);
+        RacingInsertStatement::$pdo = $this->pdo;
+        RacingInsertStatement::$raced = false;
+
+        [, $code] = registerAssetFromGrnLine($this->pdo, null, [
+            'location_code' => 'GC.7B', 'type_code' => 'OM 34', 'asset_item_type_id' => 34, 'item_name' => 'Laptop',
+        ], 1);
+
+        $this->assertTrue(RacingInsertStatement::$raced);
+        $this->assertSame('GC.7B/OM34/2', $code);
+        $this->assertSame(['GC.7B/OM34/1', 'GC.7B/OM34/2'], $this->pdo->query("SELECT item_code FROM inv_items ORDER BY item_code")->fetchAll(PDO::FETCH_COLUMN));
+    }
+
+    private function createGrnTables(): void
+    {
+        $this->pdo->exec("CREATE TABLE inv_grn_items (grn_item_id INTEGER PRIMARY KEY, grn_id INTEGER, item_id INTEGER NULL,
+            line_description TEXT, quantity_received REAL, quantity_accepted REAL DEFAULT 0, unit_cost REAL DEFAULT 0,
+            condition_on_receipt TEXT DEFAULT 'GOOD', register_as_asset INTEGER DEFAULT 0, asset_type_id INTEGER NULL,
+            asset_item_type_id INTEGER NULL, asset_code TEXT NULL, ar_condition TEXT, ar_asset_status TEXT, ar_custodian TEXT,
+            ar_custodian_role TEXT, ar_secondary_custodian TEXT, ar_site TEXT, ar_building TEXT, ar_floor_room TEXT, ar_address TEXT,
+            ar_location_id INTEGER NULL, ar_warranty_provider TEXT, ar_warranty_start_date TEXT, ar_warranty_end_date TEXT,
+            ar_warranty_period TEXT, ar_warranty_reference TEXT, ar_warranty_status TEXT, serial_number TEXT, assets_registered_at TEXT NULL)");
+        $this->pdo->exec("CREATE TABLE inv_asset_item_types (item_type_id INTEGER PRIMARY KEY, type_code TEXT)");
+        $this->pdo->exec("INSERT INTO inv_asset_item_types VALUES (34, 'OM 34')");
+        $this->pdo->exec("CREATE TABLE inv_locations (location_id INTEGER PRIMARY KEY, location_code TEXT, site_campus TEXT, building TEXT, floor TEXT, room_storage_area TEXT)");
+        $this->pdo->exec("INSERT INTO inv_locations VALUES (3, 'GC.7B', 'Hope Gardens', 'Block B', '1', 'Lab')");
+        $this->pdo->exec("CREATE TABLE system_config (config_key TEXT PRIMARY KEY, config_value TEXT)");
+    }
+
+    public function testStaleCallerLineDoesNotRegisterAssetsTwice(): void
+    {
+        $this->createGrnTables();
+        $this->pdo->exec("INSERT INTO inv_grn_items (grn_item_id, grn_id, line_description, quantity_received, unit_cost, register_as_asset, asset_item_type_id)
+                          VALUES (21, 9, 'Laptop', 2, 1200, 1, 34)");
+        $grn  = ['grn_id' => 9, 'received_date' => '2026-12-10', 'receiving_location_id' => 3, 'supplier_name' => 'Dell'];
+        $line = $this->pdo->query("SELECT * FROM inv_grn_items WHERE grn_item_id = 21")->fetch(PDO::FETCH_ASSOC);
+
+        // First request (its own cached copy of the line) registers both units
+        $this->assertSame(['GC.7B/OM34/1', 'GC.7B/OM34/2'], registerGrnLineAssets($this->pdo, $grn, $line, 1));
+        // Second request still holds the pre-registration copy of the same line
+        $this->assertSame([], registerGrnLineAssets($this->pdo, $grn, $line, 1));
+        $this->assertSame(2, (int) $this->pdo->query("SELECT COUNT(*) FROM inv_asset_details")->fetchColumn());
+    }
+
+    public function testCompletionValidatorSharedRules(): void
+    {
+        $this->createGrnTables();
+        $grn = ['receiving_location_id' => 3];
+        $ok  = ['line_description' => 'Laptop', 'item_id' => null, 'quantity_received' => 2, 'unit_cost' => 1200, 'condition_on_receipt' => 'GOOD',
+                'register_as_asset' => 1, 'asset_item_type_id' => 34, 'ar_condition' => 'New', 'ar_asset_status' => 'Active', 'ar_custodian' => 'IT'];
+
+        validateGrnLinesForCompletion($this->pdo, $grn, [$ok]);
+        // Rejected lines are exempt from asset details; inspection only needs quantities
+        validateGrnLinesForCompletion($this->pdo, $grn, [['line_description' => 'Broken', 'quantity_received' => 1, 'condition_on_receipt' => 'REJECTED', 'register_as_asset' => 1]]);
+        validateGrnLinesForCompletion($this->pdo, $grn, [['line_description' => 'Pending', 'quantity_received' => 1]], false);
+
+        $cases = [
+            'greater than zero'          => ['quantity_received' => 0],
+            'Select an inventory item'   => ['register_as_asset' => 0],
+            'Asset Item Type is required'=> ['asset_item_type_id' => null],
+            'Invalid asset item type'    => ['asset_item_type_id' => 77],
+            'Custodian is required'      => ['ar_custodian' => ''],
+            'whole-number quantity'      => ['quantity_received' => 1.5],
+            'Asset location is required' => ['ar_location_id' => 99],
+            'Unit cost'                  => ['unit_cost' => 0],
+        ];
+        foreach ($cases as $expected => $override) {
+            try {
+                validateGrnLinesForCompletion($this->pdo, $grn, [array_merge($ok, $override)]);
+                $this->fail("Expected failure: $expected");
+            } catch (Exception $e) {
+                $this->assertStringContainsString($expected, $e->getMessage());
+            }
+        }
+
+        // Zero quantity is also rejected when only sending for inspection
+        $this->expectExceptionMessage('greater than zero');
+        validateGrnLinesForCompletion($this->pdo, $grn, [['line_description' => 'Undelivered', 'quantity_received' => 0]], false);
+    }
+
     public function testClassificationFilterUsesTypeOverrideThenGroupDefault(): void
     {
         $this->pdo->exec("CREATE TABLE inv_asset_item_type_groups (group_id INTEGER PRIMARY KEY, group_code TEXT, group_name TEXT, sort_order INTEGER, is_active INTEGER DEFAULT 1, asset_type_id INTEGER NULL)");
@@ -138,5 +232,24 @@ final class AssetCodeGenerationTest extends PHPUnit\Framework\TestCase
         $this->assertSame(['OM 40'], $codes(getAssetItemTypesForClassification($this->pdo, 4)));
         $this->assertSame(['OF 1'],  $codes(getAssetItemTypesForClassification($this->pdo, 5)));
         $this->assertCount(3, getAssetItemTypesForClassification($this->pdo, null));
+    }
+}
+
+/** Injects a rival row with the same asset code right before the first inv_items insert. */
+final class RacingInsertStatement extends PDOStatement
+{
+    public static ?PDO $pdo = null;
+    public static bool $raced = false;
+
+    protected function __construct() {}
+
+    public function execute(?array $params = null): bool
+    {
+        if (!self::$raced && str_contains($this->queryString, 'INSERT INTO inv_items') && ($params[0] ?? '') === 'GC.7B/OM34/1') {
+            self::$raced = true;
+            self::$pdo->exec("INSERT INTO inv_items (item_code, item_name) VALUES ('GC.7B/OM34/1', 'Rival')");
+            self::$pdo->exec("INSERT INTO inv_asset_details (item_id, asset_code) VALUES (999, 'GC.7B/OM34/1')");
+        }
+        return parent::execute($params);
     }
 }

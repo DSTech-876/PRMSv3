@@ -84,17 +84,7 @@ if (empty($jobTitlesForCustodian)) {
 }
 
 /* Admin-configured mandatory Asset Register fields */
-$arFieldRequired = [];
-foreach (['ar_require_condition','ar_require_status','ar_require_custodian','ar_require_location','ar_require_purchase_cost'] as $arKey) {
-    try {
-        $s = $pdo->prepare("SELECT config_value FROM system_config WHERE config_key = ?");
-        $s->execute([$arKey]);
-        $val = $s->fetchColumn();
-        $arFieldRequired[$arKey] = $val !== false ? (bool) (int) $val : true;
-    } catch (Throwable $e) {
-        $arFieldRequired[$arKey] = true;
-    }
-}
+$arFieldRequired = getAssetRegisterRequiredFields($pdo);
 
 $conditionOptions = ['New','Good','Fair','Poor','Damaged'];
 $statusOptions    = ['Active','In Use','In Storage','Under Repair','Not in Service'];
@@ -154,20 +144,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $label = $desc !== '' ? $desc : ('item #' . $iid);
 
-            if ($qr <= 0) throw new Exception("Quantity received must be greater than zero for '$label'.");
-            if ($completing && $iid <= 0 && !$isAsset) {
-                throw new Exception("Select an inventory item for '$label' (or mark it to be registered as an asset) before completing the GRN.");
-            }
-            if ($completing && $isAsset && $cond !== 'REJECTED') {
-                if ($assetItemTypeId === null) throw new Exception("Asset Item Type is required for '$label' to register it in the Asset Register.");
-                if ($arFieldRequired['ar_require_condition'] && trim($row['ar_condition'] ?? '') === '') throw new Exception("Asset Condition is required for '$label'.");
-                if ($arFieldRequired['ar_require_status'] && trim($row['ar_asset_status'] ?? '') === '') throw new Exception("Asset Status is required for '$label'.");
-                if ($arFieldRequired['ar_require_custodian'] && trim($row['ar_custodian'] ?? '') === '') throw new Exception("Custodian is required for '$label'.");
-                if ($arFieldRequired['ar_require_location'] && !isset($locationsById[$arLocationId])) throw new Exception("Asset location is required for '$label'.");
-                if ($arFieldRequired['ar_require_purchase_cost'] && (float) ($row['unit_cost'] ?? 0) <= 0) throw new Exception("Unit cost (purchase cost) is required for '$label'.");
-                if (floor($qr) != $qr) throw new Exception("Asset lines must have a whole-number quantity ('$label').");
-                if ($qr > 500) throw new Exception("Cannot register more than 500 assets from a single line ('$label').");
-            }
+            // Drafts may hold PO lines not yet delivered (quantity 0); positive
+            // quantities and completion rules are enforced by
+            // validateGrnLinesForCompletion() once the lines are stored.
+            if ($qr < 0) throw new Exception("Quantity received cannot be negative for '$label'.");
 
             $lines[] = [
                 'item_id'          => $iid > 0 ? $iid : null,
@@ -263,6 +243,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $ln['grn_item_id'] = (int) $pdo->lastInsertId();
         }
         unset($ln);
+
+        // Shared completion checks (also used by the inspection -> acceptance path)
+        if ($statusAction !== 'DRAFT') {
+            $storedRows = $pdo->prepare("SELECT * FROM inv_grn_items WHERE grn_id = ? ORDER BY grn_item_id");
+            $storedRows->execute([$grnId]);
+            validateGrnLinesForCompletion($pdo, ['receiving_location_id' => $locationId], $storedRows->fetchAll(PDO::FETCH_ASSOC), $completing, $arFieldRequired);
+        }
 
         if ($completing) {
             foreach ($lines as $ln) {
@@ -432,7 +419,7 @@ function renderGrnLine($idx, array $gi, array $ctx): void
                     <div class="col-md-3">
                         <label class="form-label small mb-0">Asset Code <small class="text-muted">(auto: Location/Type/Seq)</small></label>
                         <div class="input-group input-group-sm">
-                            <input type="text" name="<?= $n ?>[asset_code]" class="form-control asset-code-input font-monospace" placeholder="GC.7B/OM34/3" value="<?= htmlspecialchars($gi['asset_code'] ?? '') ?>">
+                            <input type="text" name="<?= $n ?>[asset_code]" class="form-control asset-code-input font-monospace" placeholder="GC.7B/OM34/3" value="<?= htmlspecialchars($gi['asset_code'] ?? '') ?>" data-manual="<?= !empty($gi['asset_code']) ? '1' : '0' ?>">
                             <button type="button" class="btn btn-outline-secondary regen-code" title="Regenerate"><i class="bi bi-arrow-repeat"></i></button>
                         </div>
                         <small class="text-muted asset-code-hint">Additional units receive the following sequence numbers.</small>
@@ -705,13 +692,11 @@ $lineCtx = compact('items', 'assetTypes', 'assetItemTypes', 'locations', 'jobTit
 
     window.removeLine = function (btn) {
         const r = lineRows(btn);
-        if (tbody.querySelectorAll('tr.grn-line').length <= 1) {
-            r.main.querySelectorAll('input').forEach(i => i.value = '');
-            r.main.querySelectorAll('select').forEach(s => s.selectedIndex = 0);
-            return;
-        }
+        const last = tbody.querySelectorAll('tr.grn-line').length <= 1;
         r.asset && r.asset.remove();
         r.main.remove();
+        // Always keep one line; a fresh template avoids half-cleared state
+        if (last) window.addRow();
     };
 
     window.toggleDonationFields = function () {
@@ -790,7 +775,15 @@ $lineCtx = compact('items', 'assetTypes', 'assetItemTypes', 'locations', 'jobTit
     function applyLocationDefaults(assetRow) {
         const loc = effectiveLocation(assetRow);
         if (!loc || !loc.opt) return;
-        const set = (sel, val) => { const el = assetRow.querySelector(sel); if (el && !el.value) el.value = val || ''; };
+        // Fill empty fields, and replace earlier auto-filled values that the user
+        // has not edited; leave genuine user overrides alone.
+        const set = (sel, val) => {
+            const el = assetRow.querySelector(sel);
+            if (!el) return;
+            val = val || '';
+            const untouchedAuto = el.dataset.autoValue !== undefined && el.value === el.dataset.autoValue;
+            if (!el.value || untouchedAuto) { el.value = val; el.dataset.autoValue = val; }
+        };
         set('.ar-site', loc.opt.dataset.site);
         set('.ar-building', loc.opt.dataset.building);
         set('.ar-floor', loc.opt.dataset.floor);
@@ -867,6 +860,10 @@ $lineCtx = compact('items', 'assetTypes', 'assetItemTypes', 'locations', 'jobTit
         let missing = null;
         tbody.querySelectorAll('tr.asset-row').forEach(r => {
             if (missing || r.style.display === 'none') return;
+            // Rejected lines never create assets (matches server-side validation)
+            const main = tbody.querySelector('tr.grn-line[data-idx="' + r.dataset.idx + '"]');
+            const cond = main && main.querySelector('select[name$="[condition_on_receipt]"]');
+            if (cond && cond.value === 'REJECTED') return;
             if (!r.querySelector('.asset-type-select').value) { missing = 'Asset Item Type'; return; }
             r.querySelectorAll('.ar-required').forEach(f => { if (!missing && !f.value && !f.classList.contains('ar-location-select')) missing = f.previousElementSibling ? f.previousElementSibling.textContent.replace('*','').trim() : 'required field'; });
         });

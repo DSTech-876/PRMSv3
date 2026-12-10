@@ -122,7 +122,12 @@ Procurement officer processes the request normally
      location, auto-generated asset code, condition, status, custodian(s),
      site / building / floor-room / address and warranty details
 5. Set status to **COMPLETED** to update stock levels and register the assets,
-   or **DRAFT** to save for later.
+   or **DRAFT** to save for later. Drafts may keep PO lines that have not been
+   delivered yet (quantity `0`); positive quantities are required when sending
+   for inspection or completing. The same completion rules (catalogue item or
+   asset flag, asset item type, mandatory Asset Register fields, whole-number
+   asset quantities) are enforced by `validateGrnLinesForCompletion()` on both
+   the GRN form and the inspection → **Accept Goods** path.
 
 ### Item matching
 

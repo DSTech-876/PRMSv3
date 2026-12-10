@@ -62,6 +62,7 @@ foreach ($assetClassifications as $ac) $classificationById[(int) $ac['asset_type
 
 /* ── POST handling ──────────────────────────────────────────────────────── */
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    requireCsrfToken('/inventory/asset-item-types/list.php');
     $action = $_POST['action'] ?? '';
 
     /* Add a new type to a group */
@@ -314,6 +315,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                     <?php if ($hasClassificationColumns): ?>
                     <form method="post" class="d-flex align-items-center gap-1">
                         <input type="hidden" name="action" value="set_group_class">
+                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(ensureCsrfToken()) ?>">
                         <input type="hidden" name="group_id" value="<?= $group['group_id'] ?>">
                         <label class="small mb-0 text-nowrap">Default classification:</label>
                         <select name="asset_type_id" class="form-select form-select-sm" style="width:auto" onchange="this.form.submit()">
@@ -326,6 +328,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                     <?php endif; ?>
                     <form method="post" class="d-inline">
                         <input type="hidden" name="action" value="toggle_group">
+                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(ensureCsrfToken()) ?>">
                         <input type="hidden" name="group_id" value="<?= $group['group_id'] ?>">
                         <button type="submit" class="btn btn-sm btn-outline-light">
                             <?= $group['is_active'] ? '<i class="bi bi-toggle-on"></i> Deactivate' : '<i class="bi bi-toggle-off"></i> Activate' ?>
@@ -363,6 +366,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                                 <td>
                                     <form method="post" class="d-flex gap-1 align-items-center">
                                         <input type="hidden" name="action" value="set_type_class">
+                                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(ensureCsrfToken()) ?>">
                                         <input type="hidden" name="item_type_id" value="<?= $t['item_type_id'] ?>">
                                         <select name="asset_type_id" class="form-select form-select-sm" onchange="this.form.submit()">
                                             <option value="">— Inherit group<?= !empty($group['asset_type_id']) && isset($classificationById[(int) $group['asset_type_id']]) ? ' (' . htmlspecialchars($classificationById[(int) $group['asset_type_id']]['type_name']) . ')' : '' ?> —</option>
@@ -383,6 +387,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                                 <td class="text-end">
                                     <form method="post" class="d-inline">
                                         <input type="hidden" name="action" value="toggle_type">
+                                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(ensureCsrfToken()) ?>">
                                         <input type="hidden" name="item_type_id" value="<?= $t['item_type_id'] ?>">
                                         <button type="submit" class="btn btn-xs btn-outline-<?= $t['is_active'] ? 'danger' : 'success' ?> btn-sm py-0 px-2">
                                             <?= $t['is_active'] ? 'Deactivate' : 'Activate' ?>
@@ -407,6 +412,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
     <div class="modal-dialog">
         <form method="post" class="modal-content">
             <input type="hidden" name="action" value="add_type">
+            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(ensureCsrfToken()) ?>">
             <div class="modal-header bg-dark text-white">
                 <h5 class="modal-title" id="addTypeModalLabel"><i class="bi bi-plus-circle me-2"></i>Add Asset Item Type</h5>
                 <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
@@ -458,6 +464,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
     <div class="modal-dialog">
         <form method="post" class="modal-content">
             <input type="hidden" name="action" value="add_group">
+            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(ensureCsrfToken()) ?>">
             <div class="modal-header bg-primary text-white">
                 <h5 class="modal-title" id="addGroupModalLabel"><i class="bi bi-folder-plus me-2"></i>New Asset Item Type Group</h5>
                 <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
