@@ -224,7 +224,7 @@ class ProcurementInventoryBridge
             $insertItem = $pdo->prepare("
                 INSERT INTO inv_grn_items
                     (grn_id, item_id, po_item_id, request_item_id, line_description,
-                     quantity_expected, quantity_received, quantity_accepted, quantity_rejected,
+                     quantity_ordered, quantity_received, quantity_accepted, quantity_rejected,
                      unit_cost, condition_on_receipt, destination_location_id,
                      register_as_asset, asset_type_id, asset_item_type_id, ar_location_id)
                 VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, 'GOOD', ?, ?, ?, ?, ?)

@@ -132,6 +132,79 @@ final class AssetCodeGenerationTest extends PHPUnit\Framework\TestCase
         $this->assertSame(10, nextAssetCodeSequence($this->pdo, 'GCX7', 'OM 34'));
     }
 
+    public function testSequenceLookupToleratesMissingTableButRethrowsLockConflicts(): void
+    {
+        // Pre-migration schema (no inv_asset_details) is skipped silently
+        $this->pdo->exec("DROP TABLE inv_asset_details");
+        $this->pdo->exec("INSERT INTO inv_items (item_code, item_name) VALUES ('GC.7B/OM34/4', 'Laptop')");
+        $this->assertSame(5, nextAssetCodeSequence($this->pdo, 'GC.7B', 'OM 34'));
+        $this->assertFalse(assetCodeExists($this->pdo, 'GC.7B/OM34/9'));
+
+        // A deadlock / lock-wait failure means InnoDB rolled the transaction
+        // back; it must surface so the caller aborts instead of allocating.
+        $this->pdo->setAttribute(PDO::ATTR_STATEMENT_CLASS, [DeadlockingStatement::class]);
+        try {
+            nextAssetCodeSequence($this->pdo, 'GC.7B', 'OM 34');
+            $this->fail('Expected the deadlock to propagate from nextAssetCodeSequence()');
+        } catch (PDOException $e) {
+            $this->assertSame('40001', (string) $e->getCode());
+        }
+        try {
+            assetCodeExists($this->pdo, 'GC.7B/OM34/9');
+            $this->fail('Expected the deadlock to propagate from assetCodeExists()');
+        } catch (PDOException $e) {
+            $this->assertSame('40001', (string) $e->getCode());
+        }
+    }
+
+    public function testTransactionConflictDetection(): void
+    {
+        $deadlock = new PDOException('SQLSTATE[40001]: Serialization failure: 1213 Deadlock found when trying to get lock');
+        $deadlock->errorInfo = ['40001', 1213, 'Deadlock found when trying to get lock'];
+        $this->assertTrue(isTransactionConflictException($deadlock));
+
+        $timeout = new PDOException('SQLSTATE[HY000]: General error: 1205 Lock wait timeout exceeded');
+        $timeout->errorInfo = ['HY000', 1205, 'Lock wait timeout exceeded'];
+        $this->assertTrue(isTransactionConflictException($timeout));
+
+        $duplicate = new PDOException("SQLSTATE[23000]: Integrity constraint violation: 1062 Duplicate entry 'GC.7B/OM34/1'");
+        $duplicate->errorInfo = ['23000', 1062, 'Duplicate entry'];
+        $this->assertFalse(isTransactionConflictException($duplicate));
+        $this->assertFalse(isTransactionConflictException(new PDOException('SQLSTATE[42S02]: Base table or view not found: 1146')));
+    }
+
+    public function testConflictRetryRerunsWholeUnitOfWorkAndRollsBackOtherFailures(): void
+    {
+        $calls = 0;
+        $result = runWithTransactionConflictRetry($this->pdo, function (PDO $pdo) use (&$calls): string {
+            $calls++;
+            $pdo->exec("INSERT INTO inv_items (item_code, item_name) VALUES ('ATTEMPT-$calls', 'x')");
+            if ($calls === 1) {
+                $e = new PDOException('SQLSTATE[40001]: 1213 Deadlock found when trying to get lock');
+                $e->errorInfo = ['40001', 1213, 'Deadlock found'];
+                throw $e;
+            }
+            return 'done';
+        });
+        $this->assertSame('done', $result);
+        $this->assertSame(2, $calls);
+        $this->assertFalse($this->pdo->inTransaction());
+        // Only the successful attempt's writes survive
+        $this->assertSame(['ATTEMPT-2'], $this->pdo->query("SELECT item_code FROM inv_items")->fetchAll(PDO::FETCH_COLUMN));
+
+        try {
+            runWithTransactionConflictRetry($this->pdo, function (PDO $pdo): void {
+                $pdo->exec("INSERT INTO inv_items (item_code, item_name) VALUES ('ROLLED-BACK', 'x')");
+                throw new Exception('Validation failed');
+            });
+            $this->fail('Non-conflict exceptions must propagate');
+        } catch (Exception $e) {
+            $this->assertSame('Validation failed', $e->getMessage());
+        }
+        $this->assertFalse($this->pdo->inTransaction());
+        $this->assertSame(1, (int) $this->pdo->query("SELECT COUNT(*) FROM inv_items")->fetchColumn());
+    }
+
     public function testRegistrationRetriesWithFreshSequenceOnDuplicateKey(): void
     {
         // Simulate a concurrent registration committing the chosen code just
@@ -203,12 +276,16 @@ final class AssetCodeGenerationTest extends PHPUnit\Framework\TestCase
             'Unit cost'                  => ['unit_cost' => 0],
         ];
         foreach ($cases as $expected => $override) {
+            $caught = null;
             try {
                 validateGrnLinesForCompletion($this->pdo, $grn, [array_merge($ok, $override)]);
-                $this->fail("Expected failure: $expected");
             } catch (Exception $e) {
-                $this->assertStringContainsString($expected, $e->getMessage());
+                $caught = $e;
             }
+            // fail() lives outside the try: its AssertionFailedError is an
+            // Exception whose message would otherwise satisfy the assertion.
+            if ($caught === null) $this->fail("Expected failure: $expected");
+            $this->assertStringContainsString($expected, $caught->getMessage());
         }
 
         // Zero quantity is also rejected when only sending for inspection
@@ -232,6 +309,22 @@ final class AssetCodeGenerationTest extends PHPUnit\Framework\TestCase
         $this->assertSame(['OM 40'], $codes(getAssetItemTypesForClassification($this->pdo, 4)));
         $this->assertSame(['OF 1'],  $codes(getAssetItemTypesForClassification($this->pdo, 5)));
         $this->assertCount(3, getAssetItemTypesForClassification($this->pdo, null));
+    }
+}
+
+/** Fails every asset_code / item_code read the way InnoDB reports a deadlock. */
+final class DeadlockingStatement extends PDOStatement
+{
+    protected function __construct() {}
+
+    public function execute(?array $params = null): bool
+    {
+        if (str_contains($this->queryString, 'FROM inv_items') || str_contains($this->queryString, 'FROM inv_asset_details')) {
+            $e = new PDOException('SQLSTATE[40001]: Serialization failure: 1213 Deadlock found when trying to get lock; try restarting transaction', 40001);
+            $e->errorInfo = ['40001', 1213, 'Deadlock found when trying to get lock; try restarting transaction'];
+            throw $e;
+        }
+        return parent::execute($params);
     }
 }
 

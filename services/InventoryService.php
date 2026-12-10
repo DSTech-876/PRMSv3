@@ -1780,10 +1780,11 @@ function assetCodeTypeSegment(string $typeCode): string
  * asset register (inv_asset_details.asset_code) and catalogue codes
  * (inv_items.item_code), plus one.
  *
- * Inside a transaction (on engines that support it) the lookup is a locking
- * read, so concurrent allocators for the same prefix serialise on the index
- * range and see each other's committed codes instead of both choosing the
- * same number.
+ * Inside a transaction (on engines that support it) allocation is serialised
+ * on a per-prefix number_sequences row (see lockAssetCodePrefix()) and the
+ * lookup is a locking read, so concurrent allocators for the same prefix wait
+ * for each other and see each other's committed codes instead of both
+ * choosing the same number.
  */
 function nextAssetCodeSequence(PDO $pdo, string $locationCode, string $typeCode): int
 {
@@ -1793,6 +1794,8 @@ function nextAssetCodeSequence(PDO $pdo, string $locationCode, string $typeCode)
     $like   = str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $prefix) . '%';
     $len    = strlen($prefix) + 1;
     $lock   = dbSupportsSelectForUpdate($pdo) ? ' FOR UPDATE' : '';
+
+    lockAssetCodePrefix($pdo, $prefix);
 
     $max = 0;
     $queries = [
@@ -1804,6 +1807,9 @@ function nextAssetCodeSequence(PDO $pdo, string $locationCode, string $typeCode)
             $stmt = $pdo->prepare($sql);
             $stmt->execute([$like]);
         } catch (PDOException $e) {
+            // Tolerate a pre-migration schema, but never swallow a lock
+            // conflict: InnoDB has already rolled the transaction back.
+            if (isTransactionConflictException($e)) throw $e;
             continue;
         }
         while (($code = $stmt->fetchColumn()) !== false) {
@@ -1840,10 +1846,47 @@ function assetCodeExists(PDO $pdo, string $assetCode): bool
                 return true;
             }
         } catch (PDOException $e) {
+            if (isTransactionConflictException($e)) throw $e;
             continue;
         }
     }
     return false;
+}
+
+/**
+ * Serialise asset-code allocation for one LOCATION/TYPE/ prefix.
+ *
+ * Takes an exclusive row lock on a per-prefix number_sequences row for the
+ * rest of the current transaction. Concurrent completions allocating codes for
+ * the same prefix therefore queue on that single row instead of taking
+ * compatible gap locks on the asset_code / item_code indexes and deadlocking
+ * when they insert. No-op outside a transaction, on SQLite, or before the
+ * number_sequences migration. Returns whether a lock was taken.
+ */
+function lockAssetCodePrefix(PDO $pdo, string $prefix): bool
+{
+    if (!dbSupportsSelectForUpdate($pdo) || !numberSequencesTableExists($pdo)) return false;
+
+    $key = mb_substr('asset_code_lock:' . $prefix, 0, 100);
+    $select = $pdo->prepare("SELECT next_value FROM number_sequences WHERE sequence_key = ? FOR UPDATE");
+    $select->execute([$key]);
+    if ($select->fetchColumn() !== false) return true;
+
+    // First allocation for this prefix: create the lock row. If a concurrent
+    // creator wins the race we simply queue on its row (a rare first-time
+    // deadlock is surfaced via isTransactionConflictException() and retried
+    // by the caller's transaction boundary).
+    try {
+        $pdo->prepare("
+            INSERT INTO number_sequences (sequence_key, next_value, created_at, updated_at)
+            SELECT ?, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+            WHERE NOT EXISTS (SELECT 1 FROM number_sequences WHERE sequence_key = ?)
+        ")->execute([$key, $key]);
+    } catch (PDOException $e) {
+        if (!isDuplicateKeyException($e)) throw $e;
+    }
+    $select->execute([$key]);
+    return true;
 }
 
 /**
@@ -1854,6 +1897,49 @@ function isDuplicateKeyException(PDOException $e): bool
     if ((string) $e->getCode() === '23000') return true;
     $msg = $e->getMessage();
     return strpos($msg, '1062') !== false || stripos($msg, 'Duplicate entry') !== false || stripos($msg, 'UNIQUE constraint failed') !== false;
+}
+
+/**
+ * Whether a PDOException means the engine aborted the transaction because of
+ * a lock conflict: SQLSTATE 40001 (serialization failure), MySQL 1213
+ * (deadlock) or 1205 (lock wait timeout). InnoDB rolls back the whole
+ * transaction on a deadlock, so callers must abort or retry the entire unit
+ * of work rather than continue issuing statements.
+ */
+function isTransactionConflictException(PDOException $e): bool
+{
+    if ((string) $e->getCode() === '40001') return true;
+    $driverCode = (int) ($e->errorInfo[1] ?? 0);
+    if (in_array($driverCode, [1205, 1213], true)) return true;
+    $msg = $e->getMessage();
+    return stripos($msg, 'Deadlock found') !== false
+        || stripos($msg, 'Lock wait timeout') !== false
+        || stripos($msg, 'database is locked') !== false;
+}
+
+/**
+ * Run $work inside a transaction, retrying the whole unit of work when the
+ * engine aborts it with a lock conflict (see isTransactionConflictException()).
+ * $work receives the PDO and its return value is passed back after commit.
+ * Any other exception rolls back and is rethrown unchanged.
+ */
+function runWithTransactionConflictRetry(PDO $pdo, callable $work, int $attempts = 3)
+{
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            $pdo->beginTransaction();
+            $result = $work($pdo);
+            $pdo->commit();
+            return $result;
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            if ($e instanceof PDOException && isTransactionConflictException($e) && $attempt < $attempts) {
+                usleep(random_int(50000, 250000) * $attempt);
+                continue;
+            }
+            throw $e;
+        }
+    }
 }
 
 /**
