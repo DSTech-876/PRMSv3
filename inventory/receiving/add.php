@@ -95,8 +95,6 @@ $defaultCustodianRole = 'Property Management Officer';
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     requireCsrfToken($isEdit ? "/inventory/receiving/add.php?id=$editId" : "/inventory/receiving/add.php");
     try {
-        $pdo->beginTransaction();
-
         $poNumber       = trim($_POST['po_number'] ?? '');
         $supplierName   = trim($_POST['supplier_name'] ?? '');
         $deliveryNote   = trim($_POST['delivery_note_number'] ?? '');
@@ -187,102 +185,121 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         if (empty($lines)) throw new Exception("At least one item must be added.");
 
-        if ($isEdit) {
-            $pdo->prepare("UPDATE inv_goods_received SET
-                po_reference=?, supplier_name=?, delivery_note_number=?, invoice_number=?,
-                received_date=?, receiving_location_id=?, donor_source=?, is_non_exchange_transaction=?,
-                is_donation=?, acceptance_certificate_number=?, fair_value_assessor=?,
-                notes=?, status=?, updated_at=NOW()
-                WHERE grn_id=?")
-                ->execute([$poNumber, $supplierName, $deliveryNote, $invoiceNo,
-                    $receivedDate, $locationId, $donorInfo, $isNonExchange,
-                    $isDonation, $acceptanceCert, $fairValueAssessor,
-                    $notes, $statusAction, $editId]);
-            $grnId = $editId;
-            $pdo->prepare("DELETE FROM inv_grn_items WHERE grn_id = ?")->execute([$grnId]);
-        } else {
-            $grnNumber = InventoryService::generateDocNumber($pdo, 'GRN', 'inv_goods_received', 'grn_number');
-            $pdo->prepare("INSERT INTO inv_goods_received
-                (grn_number, po_reference, supplier_name, delivery_note_number, invoice_number,
-                 received_date, received_by, receiving_location_id, donor_source,
-                 is_non_exchange_transaction, is_donation, acceptance_certificate_number,
-                 fair_value_assessor, notes, status, created_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NOW())")
-                ->execute([$grnNumber, $poNumber, $supplierName, $deliveryNote, $invoiceNo,
-                    $receivedDate, $_SESSION['user_id'], $locationId, $donorInfo,
-                    $isNonExchange, $isDonation, $acceptanceCert, $fairValueAssessor,
-                    $notes, $statusAction]);
-            $grnId = (int) $pdo->lastInsertId();
-        }
-
-        $insertItem = $pdo->prepare("INSERT INTO inv_grn_items
-            (grn_id, item_id, po_item_id, request_item_id, line_description,
-             quantity_expected, quantity_received, quantity_accepted, quantity_rejected,
-             lot_number, batch_number, serial_number, expiry_date, unit_cost, condition_on_receipt,
-             destination_location_id, register_as_asset, asset_type_id, asset_item_type_id, asset_code,
-             ar_condition, ar_asset_status, ar_custodian, ar_custodian_role, ar_secondary_custodian,
-             ar_site, ar_building, ar_floor_room, ar_address, ar_location_id,
-             ar_warranty_provider, ar_warranty_start_date, ar_warranty_end_date, ar_warranty_period,
-             ar_warranty_reference, ar_warranty_status)
-            VALUES (?,?,?,?,?, ?,?,?,?, ?,?,?,?,?,?, ?,?,?,?,?, ?,?,?,?,?, ?,?,?,?,?, ?,?,?,?,?,?)");
-
+        // The write phase is one unit of work that is retried when InnoDB aborts
+        // it with a deadlock / lock-wait timeout (e.g. two GRNs allocating asset
+        // codes for the same location + type at once).
+        $grnId = 0;
         $registeredCodes = [];
-        foreach ($lines as &$ln) {
-            $qa   = $ln['condition'] === 'GOOD' ? $ln['qty'] : 0;
-            $qrej = $ln['condition'] === 'REJECTED' ? $ln['qty'] : 0;
-            $insertItem->execute([
-                $grnId, $ln['item_id'], $ln['po_item_id'], $ln['request_item_id'], $ln['line_description'],
-                $ln['qty_expected'], $ln['qty'], $qa, $qrej,
-                $ln['lot'], $ln['batch'], $ln['serial'], $ln['expiry'], $ln['unit_cost'], $ln['condition'],
-                $ln['ar_location_id'] ?? $locationId, $ln['register_as_asset'], $ln['asset_type_id'], $ln['asset_item_type_id'], $ln['asset_code'],
-                $ln['ar_condition'], $ln['ar_asset_status'], $ln['ar_custodian'], $ln['ar_custodian_role'], $ln['ar_secondary_custodian'],
-                $ln['ar_site'], $ln['ar_building'], $ln['ar_floor_room'], $ln['ar_address'], $ln['ar_location_id'],
-                $ln['ar_warranty_provider'], $ln['ar_warranty_start_date'], $ln['ar_warranty_end_date'], $ln['ar_warranty_period'],
-                $ln['ar_warranty_reference'], $ln['ar_warranty_status'],
-            ]);
-            $ln['grn_item_id'] = (int) $pdo->lastInsertId();
-        }
-        unset($ln);
-
-        // Shared completion checks (also used by the inspection -> acceptance path)
-        if ($statusAction !== 'DRAFT') {
-            $storedRows = $pdo->prepare("SELECT * FROM inv_grn_items WHERE grn_id = ? ORDER BY grn_item_id");
-            $storedRows->execute([$grnId]);
-            validateGrnLinesForCompletion($pdo, ['receiving_location_id' => $locationId], $storedRows->fetchAll(PDO::FETCH_ASSOC), $completing, $arFieldRequired);
-        }
-
-        if ($completing) {
-            foreach ($lines as $ln) {
-                if ($ln['condition'] === 'REJECTED') continue;
-
-                // Stock receipt against the catalogue item
-                if ($ln['item_id']) {
-                    InventoryService::updateStockLevel($pdo, $ln['item_id'], $locationId, $ln['qty'], 'add');
-                    InventoryService::recordTransaction($pdo, $ln['item_id'], $locationId, 'RECEIPT', $ln['qty'], $grnId, 'inv_goods_received',
-                        "GRN receipt from $supplierName", $_SESSION['user_id'],
-                        $ln['lot'], $ln['batch'], $ln['serial'], $ln['expiry']);
+        runWithTransactionConflictRetry($pdo, function (PDO $pdo) use (
+            $isEdit, $editId, $poNumber, $supplierName, $deliveryNote, $invoiceNo, $receivedDate, $locationId,
+            $donorInfo, $isNonExchange, $isDonation, $acceptanceCert, $fairValueAssessor, $notes, $statusAction,
+            $completing, $arFieldRequired, &$lines, &$grnId, &$registeredCodes
+        ): void {
+            if ($isEdit) {
+                // Re-check under lock: an inspection recorded since the form was
+                // opened would have validated and frozen the lines, so an edit
+                // must not silently drag the GRN back to DRAFT / INSPECTION.
+                $cur = $pdo->prepare("SELECT status FROM inv_goods_received WHERE grn_id = ?" . (dbSupportsSelectForUpdate($pdo) ? ' FOR UPDATE' : ''));
+                $cur->execute([$editId]);
+                $curStatus = $cur->fetchColumn();
+                if (!in_array($curStatus, ['DRAFT', 'INSPECTION'], true)) {
+                    throw new Exception("GRN can no longer be edited (status: " . ($curStatus ?: 'unknown') . ").");
                 }
+                $pdo->prepare("UPDATE inv_goods_received SET
+                    po_reference=?, supplier_name=?, delivery_note_number=?, invoice_number=?,
+                    received_date=?, receiving_location_id=?, donor_source=?, is_non_exchange_transaction=?,
+                    is_donation=?, acceptance_certificate_number=?, fair_value_assessor=?,
+                    notes=?, status=?, updated_at=NOW()
+                    WHERE grn_id=?")
+                    ->execute([$poNumber, $supplierName, $deliveryNote, $invoiceNo,
+                        $receivedDate, $locationId, $donorInfo, $isNonExchange,
+                        $isDonation, $acceptanceCert, $fairValueAssessor,
+                        $notes, $statusAction, $editId]);
+                $grnId = $editId;
+                $pdo->prepare("DELETE FROM inv_grn_items WHERE grn_id = ?")->execute([$grnId]);
+            } else {
+                $grnNumber = InventoryService::generateDocNumber($pdo, 'GRN', 'inv_goods_received', 'grn_number');
+                $pdo->prepare("INSERT INTO inv_goods_received
+                    (grn_number, po_reference, supplier_name, delivery_note_number, invoice_number,
+                     received_date, received_by, receiving_location_id, donor_source,
+                     is_non_exchange_transaction, is_donation, acceptance_certificate_number,
+                     fair_value_assessor, notes, status, created_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NOW())")
+                    ->execute([$grnNumber, $poNumber, $supplierName, $deliveryNote, $invoiceNo,
+                        $receivedDate, $_SESSION['user_id'], $locationId, $donorInfo,
+                        $isNonExchange, $isDonation, $acceptanceCert, $fairValueAssessor,
+                        $notes, $statusAction]);
+                $grnId = (int) $pdo->lastInsertId();
+            }
 
-                // Asset Register: one record per unit received
-                if ($ln['register_as_asset'] && $ln['asset_item_type_id']) {
-                    $stored = $pdo->prepare("SELECT * FROM inv_grn_items WHERE grn_item_id = ?");
-                    $stored->execute([$ln['grn_item_id']]);
-                    $storedLine = $stored->fetch(PDO::FETCH_ASSOC);
-                    $grnRow = [
-                        'grn_id' => $grnId, 'received_date' => $receivedDate, 'receiving_location_id' => $locationId,
-                        'supplier_name' => $supplierName, 'invoice_number' => $invoiceNo,
-                    ];
-                    foreach (registerGrnLineAssets($pdo, $grnRow, $storedLine, (int) $_SESSION['user_id']) as $code) {
-                        $registeredCodes[] = $code;
+            $insertItem = $pdo->prepare("INSERT INTO inv_grn_items
+                (grn_id, item_id, po_item_id, request_item_id, line_description,
+                 quantity_ordered, quantity_received, quantity_accepted, quantity_rejected,
+                 lot_number, batch_number, serial_number, expiry_date, unit_cost, condition_on_receipt,
+                 destination_location_id, register_as_asset, asset_type_id, asset_item_type_id, asset_code,
+                 ar_condition, ar_asset_status, ar_custodian, ar_custodian_role, ar_secondary_custodian,
+                 ar_site, ar_building, ar_floor_room, ar_address, ar_location_id,
+                 ar_warranty_provider, ar_warranty_start_date, ar_warranty_end_date, ar_warranty_period,
+                 ar_warranty_reference, ar_warranty_status)
+                VALUES (?,?,?,?,?, ?,?,?,?, ?,?,?,?,?,?, ?,?,?,?,?, ?,?,?,?,?, ?,?,?,?,?, ?,?,?,?,?,?)");
+
+            $registeredCodes = [];
+            foreach ($lines as &$ln) {
+                $qa   = $ln['condition'] === 'GOOD' ? $ln['qty'] : 0;
+                $qrej = $ln['condition'] === 'REJECTED' ? $ln['qty'] : 0;
+                $insertItem->execute([
+                    $grnId, $ln['item_id'], $ln['po_item_id'], $ln['request_item_id'], $ln['line_description'],
+                    $ln['qty_expected'], $ln['qty'], $qa, $qrej,
+                    $ln['lot'], $ln['batch'], $ln['serial'], $ln['expiry'], $ln['unit_cost'], $ln['condition'],
+                    $ln['ar_location_id'] ?? $locationId, $ln['register_as_asset'], $ln['asset_type_id'], $ln['asset_item_type_id'], $ln['asset_code'],
+                    $ln['ar_condition'], $ln['ar_asset_status'], $ln['ar_custodian'], $ln['ar_custodian_role'], $ln['ar_secondary_custodian'],
+                    $ln['ar_site'], $ln['ar_building'], $ln['ar_floor_room'], $ln['ar_address'], $ln['ar_location_id'],
+                    $ln['ar_warranty_provider'], $ln['ar_warranty_start_date'], $ln['ar_warranty_end_date'], $ln['ar_warranty_period'],
+                    $ln['ar_warranty_reference'], $ln['ar_warranty_status'],
+                ]);
+                $ln['grn_item_id'] = (int) $pdo->lastInsertId();
+            }
+            unset($ln);
+
+            // Shared completion checks (also used by the inspection -> acceptance path)
+            if ($statusAction !== 'DRAFT') {
+                $storedRows = $pdo->prepare("SELECT * FROM inv_grn_items WHERE grn_id = ? ORDER BY grn_item_id");
+                $storedRows->execute([$grnId]);
+                validateGrnLinesForCompletion($pdo, ['receiving_location_id' => $locationId], $storedRows->fetchAll(PDO::FETCH_ASSOC), $completing, $arFieldRequired);
+            }
+
+            if ($completing) {
+                foreach ($lines as $ln) {
+                    if ($ln['condition'] === 'REJECTED') continue;
+
+                    // Stock receipt against the catalogue item
+                    if ($ln['item_id']) {
+                        InventoryService::updateStockLevel($pdo, $ln['item_id'], $locationId, $ln['qty'], 'add');
+                        InventoryService::recordTransaction($pdo, $ln['item_id'], $locationId, 'RECEIPT', $ln['qty'], $grnId, 'inv_goods_received',
+                            "GRN receipt from $supplierName", $_SESSION['user_id'],
+                            $ln['lot'], $ln['batch'], $ln['serial'], $ln['expiry']);
+                    }
+
+                    // Asset Register: one record per unit received
+                    if ($ln['register_as_asset'] && $ln['asset_item_type_id']) {
+                        $stored = $pdo->prepare("SELECT * FROM inv_grn_items WHERE grn_item_id = ?");
+                        $stored->execute([$ln['grn_item_id']]);
+                        $storedLine = $stored->fetch(PDO::FETCH_ASSOC);
+                        $grnRow = [
+                            'grn_id' => $grnId, 'received_date' => $receivedDate, 'receiving_location_id' => $locationId,
+                            'supplier_name' => $supplierName, 'invoice_number' => $invoiceNo,
+                        ];
+                        foreach (registerGrnLineAssets($pdo, $grnRow, $storedLine, (int) $_SESSION['user_id']) as $code) {
+                            $registeredCodes[] = $code;
+                        }
                     }
                 }
             }
-        }
 
-        $auditNote = "GRN $statusAction";
-        if ($registeredCodes) $auditNote .= '; assets registered: ' . implode(', ', array_slice($registeredCodes, 0, 20)) . (count($registeredCodes) > 20 ? '…' : '');
-        logInventoryAudit($pdo, 'inv_goods_received', $grnId, $isEdit ? 'UPDATED' : 'CREATED', $auditNote);
-        $pdo->commit();
+            $auditNote = "GRN $statusAction";
+            if ($registeredCodes) $auditNote .= '; assets registered: ' . implode(', ', array_slice($registeredCodes, 0, 20)) . (count($registeredCodes) > 20 ? '…' : '');
+            logInventoryAudit($pdo, 'inv_goods_received', $grnId, $isEdit ? 'UPDATED' : 'CREATED', $auditNote);
+        });
 
         $msg = $isEdit ? "GRN updated." : "GRN created.";
         if ($registeredCodes) $msg .= ' ' . count($registeredCodes) . ' asset(s) registered.';
@@ -316,12 +333,27 @@ function renderGrnLine($idx, array $gi, array $ctx): void
     $n = "line[$idx]";
     $isAsset = !empty($gi['register_as_asset']);
     $hasItem = !empty($gi['item_id']);
+
+    // Site / building / floor default from the asset (or receiving) location and
+    // are replaced when that location changes unless the user overrode them.
+    // The "was auto-filled" state is not stored, so on reopen treat a saved
+    // value that still equals the saved location's default as automatic.
+    $effLocId = !empty($gi['ar_location_id']) ? (int) $gi['ar_location_id'] : (int) ($receivingLocationId ?? 0);
+    $effLoc   = $locationsById[$effLocId] ?? null;
+    $autoAttr = static function (string $field, ?string $locValue) use ($gi): string {
+        $val = trim((string) ($gi[$field] ?? ''));
+        if ($val === '' || $locValue === null || $val !== trim($locValue)) return '';
+        return ' data-auto-value="' . htmlspecialchars($val) . '"';
+    };
+    $siteAuto     = $autoAttr('ar_site', $effLoc['site_name'] ?? null);
+    $buildingAuto = $autoAttr('ar_building', $effLoc['building'] ?? null);
+    $floorAuto    = $autoAttr('ar_floor_room', $effLoc ? trim(($effLoc['floor'] ?? '') . ' ' . ($effLoc['room_storage_area'] ?? '')) : null);
     ?>
     <tr class="grn-line" data-idx="<?= $idx ?>">
         <td style="min-width:260px">
             <input type="hidden" name="<?= $n ?>[po_item_id]" value="<?= htmlspecialchars($gi['po_item_id'] ?? '') ?>">
             <input type="hidden" name="<?= $n ?>[request_item_id]" value="<?= htmlspecialchars($gi['request_item_id'] ?? '') ?>">
-            <input type="hidden" name="<?= $n ?>[qty_expected]" value="<?= htmlspecialchars($gi['quantity_expected'] ?? '') ?>">
+            <input type="hidden" name="<?= $n ?>[qty_expected]" value="<?= htmlspecialchars($gi['quantity_ordered'] ?? '') ?>">
             <select name="<?= $n ?>[item_id]" class="form-select form-select-sm item-select">
                 <option value="">-- Not in catalogue --</option>
                 <?php foreach ($items as $it): ?>
@@ -346,9 +378,9 @@ function renderGrnLine($idx, array $gi, array $ctx): void
         <td><input type="date" name="<?= $n ?>[expiry_date]" class="form-control form-control-sm" value="<?= htmlspecialchars($gi['expiry_date'] ?? '') ?>"></td>
         <td>
             <input type="number" step="0.01" min="0" name="<?= $n ?>[qty_received]" class="form-control form-control-sm text-end qty-input"
-                   value="<?= htmlspecialchars($gi['quantity_received'] ?? ($gi['quantity_expected'] ?? '')) ?>">
-            <?php if (isset($gi['quantity_expected']) && $gi['quantity_expected'] !== null && $gi['quantity_expected'] !== ''): ?>
-            <small class="text-muted">Expected: <?= htmlspecialchars((string) (float) $gi['quantity_expected']) ?></small>
+                   value="<?= htmlspecialchars($gi['quantity_received'] ?? ($gi['quantity_ordered'] ?? '')) ?>">
+            <?php if (isset($gi['quantity_ordered']) && $gi['quantity_ordered'] !== null && $gi['quantity_ordered'] !== ''): ?>
+            <small class="text-muted">Expected: <?= htmlspecialchars((string) (float) $gi['quantity_ordered']) ?></small>
             <?php endif; ?>
         </td>
         <td><input type="number" step="0.01" min="0" name="<?= $n ?>[unit_cost]" class="form-control form-control-sm text-end unit-cost-input" value="<?= htmlspecialchars($gi['unit_cost'] ?? '') ?>"></td>
@@ -462,15 +494,15 @@ function renderGrnLine($idx, array $gi, array $ctx): void
                     </div>
                     <div class="col-md-3">
                         <label class="form-label small mb-0">Site / Campus</label>
-                        <input type="text" name="<?= $n ?>[ar_site]" class="form-control form-control-sm ar-site" placeholder="Defaults from location" value="<?= htmlspecialchars($gi['ar_site'] ?? '') ?>">
+                        <input type="text" name="<?= $n ?>[ar_site]" class="form-control form-control-sm ar-site" placeholder="Defaults from location" value="<?= htmlspecialchars($gi['ar_site'] ?? '') ?>"<?= $siteAuto ?>>
                     </div>
                     <div class="col-md-3">
                         <label class="form-label small mb-0">Building</label>
-                        <input type="text" name="<?= $n ?>[ar_building]" class="form-control form-control-sm ar-building" placeholder="Defaults from location" value="<?= htmlspecialchars($gi['ar_building'] ?? '') ?>">
+                        <input type="text" name="<?= $n ?>[ar_building]" class="form-control form-control-sm ar-building" placeholder="Defaults from location" value="<?= htmlspecialchars($gi['ar_building'] ?? '') ?>"<?= $buildingAuto ?>>
                     </div>
                     <div class="col-md-3">
                         <label class="form-label small mb-0">Floor / Room</label>
-                        <input type="text" name="<?= $n ?>[ar_floor_room]" class="form-control form-control-sm ar-floor" placeholder="Defaults from location" value="<?= htmlspecialchars($gi['ar_floor_room'] ?? '') ?>">
+                        <input type="text" name="<?= $n ?>[ar_floor_room]" class="form-control form-control-sm ar-floor" placeholder="Defaults from location" value="<?= htmlspecialchars($gi['ar_floor_room'] ?? '') ?>"<?= $floorAuto ?>>
                     </div>
                     <div class="col-md-6">
                         <label class="form-label small mb-0">Address</label>
@@ -517,8 +549,9 @@ function renderGrnLine($idx, array $gi, array $ctx): void
     <?php
 }
 
-$lineCtx = compact('items', 'assetTypes', 'assetItemTypes', 'locations', 'jobTitlesForCustodian',
+$lineCtx = compact('items', 'assetTypes', 'assetItemTypes', 'locations', 'locationsById', 'jobTitlesForCustodian',
     'conditionOptions', 'statusOptions', 'warrantyStatuses', 'defaultCustodianRole', 'arCssReq', 'arStar');
+$lineCtx['receivingLocationId'] = (int) ($grn['receiving_location_id'] ?? 0);
 ?>
 
 <div class="d-flex justify-content-between align-items-center mb-4">

@@ -126,8 +126,10 @@ Procurement officer processes the request normally
    delivered yet (quantity `0`); positive quantities are required when sending
    for inspection or completing. The same completion rules (catalogue item or
    asset flag, asset item type, mandatory Asset Register fields, whole-number
-   asset quantities) are enforced by `validateGrnLinesForCompletion()` on both
-   the GRN form and the inspection → **Accept Goods** path.
+   asset quantities) are enforced by `validateGrnLinesForCompletion()` on the
+   GRN form, when inspection results are recorded (the GRN leaves the editable
+   `DRAFT` / `INSPECTION` states at that point, so missing details must be
+   corrected first) and again on the **Accept Goods** path.
 
 ### Item matching
 
@@ -149,6 +151,14 @@ in the form **`LOCATION/TYPE/SEQ`**, e.g. `GC.7B/OM34/3`:
 When a GRN line is completed/accepted, `registerGrnLineAssets()` creates one
 asset record (`inv_items` + `inv_asset_details`) per accepted unit, each with
 its own consecutive code, linked back to the GRN via `grn_id` / `grn_item_id`.
+
+Inside a transaction, allocation for one `LOCATION/TYPE/` prefix is serialised
+on a per-prefix `number_sequences` row (`lockAssetCodePrefix()`), so concurrent
+GRN completions queue instead of taking compatible gap locks and deadlocking on
+insert. Deadlocks / lock-wait timeouts (`isTransactionConflictException()`) are
+never swallowed by the lookup helpers; the GRN form and view run the whole
+unit of work through `runWithTransactionConflictRetry()`, which retries the
+entire transaction because InnoDB rolls back the whole transaction on a deadlock.
 
 ### Asset classification during quote review
 

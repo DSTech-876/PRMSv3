@@ -50,106 +50,112 @@ try {
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $action = $_POST['action'] ?? '';
     try {
-        $pdo->beginTransaction();
+        // The whole inspect / accept unit of work is retried when InnoDB aborts
+        // it with a deadlock or lock-wait timeout (asset code allocation and
+        // stock updates take row locks that concurrent GRNs may contend on).
+        runWithTransactionConflictRetry($pdo, function (PDO $pdo) use ($action, $grn, $grnId, $loadLineItems, &$lineItems): void {
+            if ($action === 'inspect' && has_permission('inspect_goods') && in_array($grn['status'], ['DRAFT', 'RECEIVED', 'INSPECTION'])) {
+                // Recording inspection results moves the GRN out of the editable
+                // DRAFT / INSPECTION states, so the lines must already satisfy
+                // every acceptance rule (quantities, catalogue item or asset
+                // flag, asset item type, mandatory Asset Register fields).
+                // Otherwise the GRN would reach INSPECTED with no UI path left
+                // to correct the missing details before acceptance.
+                $lineItems = $loadLineItems($pdo, $grnId, true);
+                validateGrnLinesForCompletion($pdo, $grn, $lineItems, true);
 
-        if ($action === 'inspect' && has_permission('inspect_goods') && in_array($grn['status'], ['DRAFT', 'RECEIVED', 'INSPECTION'])) {
-            // Drafts may hold undelivered (zero-quantity) lines; inspection needs real quantities
-            validateGrnLinesForCompletion($pdo, $grn, $lineItems, false);
+                // Update line-item inspection results
+                $inspResults = $_POST['inspection_status'] ?? [];
+                $inspNotes = $_POST['inspection_notes'] ?? [];
+                $updateInsp = $pdo->prepare("UPDATE inv_grn_items SET inspection_status = ?, quality_notes = ? WHERE grn_item_id = ?");
 
-            // Update line-item inspection results
-            $inspResults = $_POST['inspection_status'] ?? [];
-            $inspNotes = $_POST['inspection_notes'] ?? [];
-            $updateInsp = $pdo->prepare("UPDATE inv_grn_items SET inspection_status = ?, quality_notes = ? WHERE grn_item_id = ?");
-
-            foreach ($inspResults as $itemId => $result) {
-                if (in_array($result, ['PASS', 'FAIL', 'CONDITIONAL'])) {
-                    $updateInsp->execute([$result, $inspNotes[$itemId] ?? null, (int) $itemId]);
-                }
-            }
-
-            // Check if any items require quarantine (FAIL status)
-            $inspNote = trim($_POST['overall_inspection_notes'] ?? '');
-            $allPass = !in_array('FAIL', $inspResults);
-            $overallResult = $allPass ? 'PASS' : 'CONDITIONAL';
-
-            $pdo->prepare("UPDATE inv_goods_received SET
-                inspected_by = ?, inspection_date = CURDATE(), inspection_result = ?,
-                inspection_notes = ?, status = ?
-                WHERE grn_id = ?")
-                ->execute([$_SESSION['user_id'], $overallResult, $inspNote,
-                    $allPass ? 'INSPECTED' : 'QUARANTINE', $grnId]);
-
-            logInventoryAudit($pdo, 'inv_goods_received', $grnId, 'INSPECTED', "Inspection completed: $overallResult");
-
-        } elseif ($action === 'accept' && in_array($grn['status'], ['INSPECTED', 'RECEIVED'])) {
-            // Accept goods — move stock into inventory
-            requireOpenPeriod($pdo);
-
-            // Lock the GRN and re-check its status so two concurrent acceptances
-            // cannot both record stock / register assets.
-            $lockGrn = $pdo->prepare("SELECT status FROM inv_goods_received WHERE grn_id = ?" . (dbSupportsSelectForUpdate($pdo) ? ' FOR UPDATE' : ''));
-            $lockGrn->execute([$grnId]);
-            $currentStatus = $lockGrn->fetchColumn();
-            if (!in_array($currentStatus, ['INSPECTED', 'RECEIVED'], true)) {
-                throw new Exception("GRN has already been processed (status: " . ($currentStatus ?: 'unknown') . ").");
-            }
-
-            // Re-read the lines inside the transaction and apply the same
-            // completion rules as inventory/receiving/add.php before touching
-            // stock or the Asset Register.
-            $lineItems = $loadLineItems($pdo, $grnId, true);
-            validateGrnLinesForCompletion($pdo, $grn, $lineItems, true);
-
-            $registeredCodes = [];
-            foreach ($lineItems as $li) {
-                $acceptedQty = (float) $li['quantity_accepted'];
-                if ($acceptedQty <= 0) $acceptedQty = (float) $li['quantity_received'];
-
-                // Asset Register records for lines flagged as assets
-                foreach (registerGrnLineAssets($pdo, $grn, $li, (int) $_SESSION['user_id']) as $code) {
-                    $registeredCodes[] = $code;
+                foreach ($inspResults as $itemId => $result) {
+                    if (in_array($result, ['PASS', 'FAIL', 'CONDITIONAL'])) {
+                        $updateInsp->execute([$result, $inspNotes[$itemId] ?? null, (int) $itemId]);
+                    }
                 }
 
-                if ($acceptedQty > 0 && !empty($li['item_id'])) {
-                    increaseStock($pdo, $li['item_id'], $grn['receiving_location_id'], $acceptedQty, [
-                        'batch_lot_number' => $li['batch_lot_number'],
-                        'serial_number' => $li['serial_number'],
-                        'expiry_date' => $li['expiry_date'],
-                        'unit_cost' => $li['unit_cost'],
-                    ]);
-                    updateAverageCost($pdo, $li['item_id']);
-                    recordStockTransaction($pdo, [
-                        'transaction_type' => 'RECEIVE',
-                        'item_id' => $li['item_id'],
-                        'location_id' => $grn['receiving_location_id'],
-                        'quantity' => $acceptedQty,
-                        'unit_cost' => $li['unit_cost'],
-                        'total_cost' => $acceptedQty * $li['unit_cost'],
-                        'reference_type' => 'inv_goods_received',
-                        'reference_id' => $grnId,
-                        'reference_number' => $grn['grn_number'],
-                        'batch_lot_number' => $li['batch_lot_number'],
-                        'serial_number' => $li['serial_number'],
-                        'expiry_date' => $li['expiry_date'],
-                        'notes' => "GRN accepted",
-                    ]);
+                // Check if any items require quarantine (FAIL status)
+                $inspNote = trim($_POST['overall_inspection_notes'] ?? '');
+                $allPass = !in_array('FAIL', $inspResults);
+                $overallResult = $allPass ? 'PASS' : 'CONDITIONAL';
+
+                $pdo->prepare("UPDATE inv_goods_received SET
+                    inspected_by = ?, inspection_date = CURDATE(), inspection_result = ?,
+                    inspection_notes = ?, status = ?
+                    WHERE grn_id = ?")
+                    ->execute([$_SESSION['user_id'], $overallResult, $inspNote,
+                        $allPass ? 'INSPECTED' : 'QUARANTINE', $grnId]);
+
+                logInventoryAudit($pdo, 'inv_goods_received', $grnId, 'INSPECTED', "Inspection completed: $overallResult");
+
+            } elseif ($action === 'accept' && in_array($grn['status'], ['INSPECTED', 'RECEIVED'])) {
+                // Accept goods — move stock into inventory
+                requireOpenPeriod($pdo);
+
+                // Lock the GRN and re-check its status so two concurrent acceptances
+                // cannot both record stock / register assets.
+                $lockGrn = $pdo->prepare("SELECT status FROM inv_goods_received WHERE grn_id = ?" . (dbSupportsSelectForUpdate($pdo) ? ' FOR UPDATE' : ''));
+                $lockGrn->execute([$grnId]);
+                $currentStatus = $lockGrn->fetchColumn();
+                if (!in_array($currentStatus, ['INSPECTED', 'RECEIVED'], true)) {
+                    throw new Exception("GRN has already been processed (status: " . ($currentStatus ?: 'unknown') . ").");
                 }
+
+                // Re-read the lines inside the transaction and apply the same
+                // completion rules as inventory/receiving/add.php before touching
+                // stock or the Asset Register.
+                $lineItems = $loadLineItems($pdo, $grnId, true);
+                validateGrnLinesForCompletion($pdo, $grn, $lineItems, true);
+
+                $registeredCodes = [];
+                foreach ($lineItems as $li) {
+                    $acceptedQty = (float) $li['quantity_accepted'];
+                    if ($acceptedQty <= 0) $acceptedQty = (float) $li['quantity_received'];
+
+                    // Asset Register records for lines flagged as assets
+                    foreach (registerGrnLineAssets($pdo, $grn, $li, (int) $_SESSION['user_id']) as $code) {
+                        $registeredCodes[] = $code;
+                    }
+
+                    if ($acceptedQty > 0 && !empty($li['item_id'])) {
+                        increaseStock($pdo, $li['item_id'], $grn['receiving_location_id'], $acceptedQty, [
+                            'batch_lot_number' => $li['batch_lot_number'],
+                            'serial_number' => $li['serial_number'],
+                            'expiry_date' => $li['expiry_date'],
+                            'unit_cost' => $li['unit_cost'],
+                        ]);
+                        updateAverageCost($pdo, $li['item_id']);
+                        recordStockTransaction($pdo, [
+                            'transaction_type' => 'RECEIVE',
+                            'item_id' => $li['item_id'],
+                            'location_id' => $grn['receiving_location_id'],
+                            'quantity' => $acceptedQty,
+                            'unit_cost' => $li['unit_cost'],
+                            'total_cost' => $acceptedQty * $li['unit_cost'],
+                            'reference_type' => 'inv_goods_received',
+                            'reference_id' => $grnId,
+                            'reference_number' => $grn['grn_number'],
+                            'batch_lot_number' => $li['batch_lot_number'],
+                            'serial_number' => $li['serial_number'],
+                            'expiry_date' => $li['expiry_date'],
+                            'notes' => "GRN accepted",
+                        ]);
+                    }
+                }
+
+                $pdo->prepare("UPDATE inv_goods_received SET status = 'COMPLETED' WHERE grn_id = ?")->execute([$grnId]);
+
+                // Create and lock GRN document
+                createAndLockDocument($pdo, 'GOODS_RECEIVED_NOTE', 'inv_goods_received', $grnId, "GRN " . $grn['grn_number'] . " accepted");
+
+                logInventoryAudit($pdo, 'inv_goods_received', $grnId, 'ACCEPTED', "GRN accepted and stock recorded"
+                    . ($registeredCodes ? '; assets registered: ' . implode(', ', array_slice($registeredCodes, 0, 20)) : ''));
             }
-
-            $pdo->prepare("UPDATE inv_goods_received SET status = 'COMPLETED' WHERE grn_id = ?")->execute([$grnId]);
-
-            // Create and lock GRN document
-            createAndLockDocument($pdo, 'GOODS_RECEIVED_NOTE', 'inv_goods_received', $grnId, "GRN " . $grn['grn_number'] . " accepted");
-
-            logInventoryAudit($pdo, 'inv_goods_received', $grnId, 'ACCEPTED', "GRN accepted and stock recorded"
-                . ($registeredCodes ? '; assets registered: ' . implode(', ', array_slice($registeredCodes, 0, 20)) : ''));
-        }
-
-        $pdo->commit();
+        });
         pop("GRN updated.", "/inventory/receiving/view.php?id=$grnId", 1800, 'success');
         exit;
     } catch (Exception $e) {
-        $pdo->rollBack();
         $error = extractDbMessage($e);
     }
 }
