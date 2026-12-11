@@ -25,6 +25,11 @@ body.prms-body {
 
 .card-header {
   border-bottom: 1px solid var(--modern-border);
+}
+
+/* Only apply the light gradient to neutral headers; a background-image
+   would otherwise paint over Bootstrap .bg-* colours and hide white text. */
+.card-header:not([class*="bg-"]) {
   background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
 }
 

@@ -10,20 +10,42 @@
   color: #374151;
 }
 
-/* ── Table header ── */
-.table thead {
+/* ── Table header ──
+   The green brand header applies only to plain <thead>. When a Bootstrap
+   variant (.table-light, .table-dark, …) is used, let Bootstrap supply
+   background + text colour so headings stay readable. */
+.table thead:not([class*="table-"]) {
   background: linear-gradient(90deg, #0b5e2b, #0d7a38);
 }
 
 .table thead th {
-  color: #f0fdf4;
   font-weight: 600;
-  border-color: rgba(255,255,255,0.12);
   text-transform: uppercase;
   font-size: 0.76rem;
   letter-spacing: 0.06em;
   padding: 0.85rem 1rem;
   white-space: nowrap;
+}
+
+.table thead:not([class*="table-"]) th {
+  color: #f0fdf4;
+  border-color: rgba(255,255,255,0.12);
+  /* Bootstrap 5.3 paints --bs-table-bg (white) on every cell; clear it so
+     the thead gradient shows behind the light text. */
+  background-color: transparent;
+  box-shadow: none;
+}
+
+.table thead:not([class*="table-"]) tr[class*="table-"] th {
+  background-color: var(--bs-table-bg);
+  color: var(--bs-table-color);
+}
+
+.table thead.table-light th,
+.table thead.table-secondary th,
+.table thead tr.table-light th,
+.table thead tr.table-secondary th {
+  color: #1f2937;
 }
 
 /* ── Table body rows ── */
