@@ -100,7 +100,7 @@ function isCollapsibleActive($urls, $currentPage) {
         <p class="sidebar-filter__status" id="sidebarNavFilterStatus" role="status" aria-live="polite"></p>
     </div>
 
-    <ul class="nav flex-column px-2">
+    <ul class="nav flex-column px-2 sidebar-nav">
 
         <!-- ===== REQUESTOR DASHBOARD ===== -->
         <?php if ($roleName === 'Requestor'): ?>

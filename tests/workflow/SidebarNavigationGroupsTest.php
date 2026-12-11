@@ -88,6 +88,17 @@ sidebarAssert(
 );
 
 sidebarAssert(
+    'collapsing grid item carries no padding so closed groups reach zero height',
+    preg_match('/\.sidebar-group-body\s*\{[^}]*\bpadding\b/', $css) !== 1
+);
+
+sidebarAssert(
+    'navigation list grows so footer actions sink to the bottom',
+    strpos($sidebar, '<ul class="nav flex-column px-2 sidebar-nav">') !== false
+        && preg_match('/\.sidebar-nav\s*\{[^}]*flex:\s*1 1 auto;/', $css) === 1
+);
+
+sidebarAssert(
     'script opens the group containing the active link',
     strpos($script, "panel.querySelector('.sidebar-active')") !== false
 );
