@@ -35,21 +35,60 @@ UPDATE `inv_asset_details` ad
  WHERE ad.asset_item_type_id IS NOT NULL AND ait.item_type_id IS NULL;
 
 -- ─── 2. Add restrictive foreign keys ─────────────────────────────────────────
+-- ADD CONSTRAINT IF NOT EXISTS is not valid syntax in MySQL/MariaDB, so each
+-- constraint is guarded by an information_schema existence check inside a
+-- temporary stored procedure (same pattern as 2026_08_19_add_branch_id_to_users).
 
-ALTER TABLE `procurement_request_items`
-  ADD CONSTRAINT IF NOT EXISTS `fk_pri_asset_item_type`
-    FOREIGN KEY (`asset_item_type_id`) REFERENCES `inv_asset_item_types` (`item_type_id`)
-    ON DELETE RESTRICT ON UPDATE CASCADE;
+DROP PROCEDURE IF EXISTS `_add_asset_item_type_fks`;
 
-ALTER TABLE `inv_grn_items`
-  ADD CONSTRAINT IF NOT EXISTS `fk_grn_items_asset_item_type`
-    FOREIGN KEY (`asset_item_type_id`) REFERENCES `inv_asset_item_types` (`item_type_id`)
-    ON DELETE RESTRICT ON UPDATE CASCADE;
+DELIMITER $$
 
-ALTER TABLE `inv_asset_details`
-  ADD CONSTRAINT IF NOT EXISTS `fk_asset_details_asset_item_type`
-    FOREIGN KEY (`asset_item_type_id`) REFERENCES `inv_asset_item_types` (`item_type_id`)
-    ON DELETE RESTRICT ON UPDATE CASCADE;
+CREATE PROCEDURE `_add_asset_item_type_fks`()
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME = 'procurement_request_items'
+       AND CONSTRAINT_NAME = 'fk_pri_asset_item_type'
+       AND CONSTRAINT_TYPE = 'FOREIGN KEY'
+  ) THEN
+    ALTER TABLE `procurement_request_items`
+      ADD CONSTRAINT `fk_pri_asset_item_type`
+        FOREIGN KEY (`asset_item_type_id`) REFERENCES `inv_asset_item_types` (`item_type_id`)
+        ON DELETE RESTRICT ON UPDATE CASCADE;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME = 'inv_grn_items'
+       AND CONSTRAINT_NAME = 'fk_grn_items_asset_item_type'
+       AND CONSTRAINT_TYPE = 'FOREIGN KEY'
+  ) THEN
+    ALTER TABLE `inv_grn_items`
+      ADD CONSTRAINT `fk_grn_items_asset_item_type`
+        FOREIGN KEY (`asset_item_type_id`) REFERENCES `inv_asset_item_types` (`item_type_id`)
+        ON DELETE RESTRICT ON UPDATE CASCADE;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME = 'inv_asset_details'
+       AND CONSTRAINT_NAME = 'fk_asset_details_asset_item_type'
+       AND CONSTRAINT_TYPE = 'FOREIGN KEY'
+  ) THEN
+    ALTER TABLE `inv_asset_details`
+      ADD CONSTRAINT `fk_asset_details_asset_item_type`
+        FOREIGN KEY (`asset_item_type_id`) REFERENCES `inv_asset_item_types` (`item_type_id`)
+        ON DELETE RESTRICT ON UPDATE CASCADE;
+  END IF;
+END$$
+
+DELIMITER ;
+
+CALL `_add_asset_item_type_fks`();
+DROP PROCEDURE IF EXISTS `_add_asset_item_type_fks`;
 
 -- ─── Verification ────────────────────────────────────────────────────────────
 -- SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS
