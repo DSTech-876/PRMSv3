@@ -73,9 +73,17 @@ h1, h2, h3, h4, h5, h6 {
   font-weight: 600;
 }
 
+/* Headings inside coloured containers (card/modal headers, .text-white,
+   .bg-*) must inherit the container colour instead of --text-primary. */
 .text-white h1, .text-white h2, .text-white h3,
-.text-white h4, .text-white h5, .text-white h6 {
-  color: #000000;
+.text-white h4, .text-white h5, .text-white h6,
+.card-header h1, .card-header h2, .card-header h3,
+.card-header h4, .card-header h5, .card-header h6,
+.modal-header h1, .modal-header h2, .modal-header h3,
+.modal-header h4, .modal-header h5, .modal-header h6,
+[class*="bg-"] > h1, [class*="bg-"] > h2, [class*="bg-"] > h3,
+[class*="bg-"] > h4, [class*="bg-"] > h5, [class*="bg-"] > h6 {
+  color: inherit;
 }
 
 a { color: var(--dgc-green); }
@@ -441,6 +449,14 @@ a:hover { color: var(--dgc-green-dark); }
   font-weight: 600;
   font-size: 0.88rem;
   color: var(--text-primary);
+}
+
+/* Dark Bootstrap backgrounds need light text even when .text-white is omitted */
+.card-header.bg-dark, .card-header.bg-primary, .card-header.bg-success,
+.card-header.bg-danger, .card-header.bg-secondary,
+.modal-header.bg-dark, .modal-header.bg-primary, .modal-header.bg-success,
+.modal-header.bg-danger, .modal-header.bg-secondary {
+  color: #ffffff;
 }
 
 .card-body {

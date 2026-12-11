@@ -2,7 +2,8 @@
 /**
  * Inventory → Asset Item Types
  * Manage the four group registries (OF, OM, E, ITEM) and their specific types.
- * Supports inline add and deactivate/reactivate.
+ * Supports inline add, deactivate/reactivate, and permission-gated edit
+ * (edit_asset_item_types) / delete (delete_asset_item_types).
  */
 $REQUIRE_PERMISSION = 'manage_inventory_items';
 require_once $_SERVER['DOCUMENT_ROOT'] . '/config/page_guard.php';
@@ -45,6 +46,39 @@ if (!aitTableExists($pdo)) {
 
 $errors   = [];
 $success  = '';
+
+/* Edit / delete are permission-gated (migration 2026_12_11). Admin & SuperAdmin always pass hasPermission(). */
+$canEdit   = hasPermission('edit_asset_item_types');
+$canDelete = hasPermission('delete_asset_item_types');
+
+/**
+ * Count rows in other tables that reference an asset item type.
+ * Columns only exist after certain migrations, so each is checked first.
+ */
+function aitUsageCounts(PDO $pdo, int $typeId): array
+{
+    $refs = [
+        'inv_items'                  => 'inventory items',
+        'inv_asset_details'          => 'registered assets',
+        'inv_grn_items'              => 'GRN lines',
+        'procurement_request_items'  => 'procurement request items',
+    ];
+    $usage = [];
+    foreach ($refs as $table => $label) {
+        try {
+            $c = $pdo->prepare("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = 'asset_item_type_id'");
+            $c->execute([$table]);
+            if ((int) $c->fetchColumn() === 0) continue;
+            $n = $pdo->prepare("SELECT COUNT(*) FROM `$table` WHERE asset_item_type_id = ?");
+            $n->execute([$typeId]);
+            $cnt = (int) $n->fetchColumn();
+            if ($cnt > 0) $usage[$label] = $cnt;
+        } catch (Throwable $e) {
+            // table missing — treat as unused
+        }
+    }
+    return $usage;
+}
 
 /* Classification mapping columns (migration 2026_12_10) */
 $hasClassificationColumns = (function (PDO $pdo): bool {
@@ -230,6 +264,137 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
+    /* Edit a type's code / name */
+    if ($action === 'edit_type') {
+        $typeId   = (int) ($_POST['item_type_id'] ?? 0);
+        $typeCode = strtoupper(trim($_POST['type_code'] ?? ''));
+        $typeName = strtoupper(trim($_POST['type_name'] ?? ''));
+        if (!$canEdit) {
+            $errors[] = 'You do not have permission to edit asset item types.';
+        } elseif ($typeId <= 0) {
+            $errors[] = 'Invalid type selected.';
+        } elseif ($typeCode === '' || $typeName === '') {
+            $errors[] = 'Type code and type name are required.';
+        } else {
+            $row = $pdo->prepare("SELECT type_code, type_name FROM inv_asset_item_types WHERE item_type_id = ?");
+            $row->execute([$typeId]);
+            $old = $row->fetch(PDO::FETCH_ASSOC);
+            $dup = $pdo->prepare("SELECT COUNT(*) FROM inv_asset_item_types WHERE type_code = ? AND item_type_id <> ?");
+            $dup->execute([$typeCode, $typeId]);
+            if (!$old) {
+                $errors[] = 'Asset item type not found.';
+            } elseif ((int) $dup->fetchColumn() > 0) {
+                $errors[] = "Type code '$typeCode' is already in use.";
+            } else {
+                $pdo->prepare("UPDATE inv_asset_item_types SET type_code = ?, type_name = ? WHERE item_type_id = ?")
+                    ->execute([$typeCode, $typeName, $typeId]);
+                logInventoryAudit($pdo, 'inv_asset_item_types', $typeId, 'UPDATE',
+                    "Type edited: {$old['type_code']} - {$old['type_name']} → $typeCode - $typeName");
+                $success = 'Updated <strong>' . htmlspecialchars($typeCode) . ' — ' . htmlspecialchars($typeName) . '</strong>.';
+            }
+        }
+    }
+
+    /* Edit a group's code / name / description */
+    if ($action === 'edit_group') {
+        $groupId   = (int) ($_POST['group_id'] ?? 0);
+        $groupCode = strtoupper(trim($_POST['group_code'] ?? ''));
+        $groupName = trim($_POST['group_name'] ?? '');
+        $groupDesc = trim($_POST['group_description'] ?? '');
+        if (!$canEdit) {
+            $errors[] = 'You do not have permission to edit asset item type groups.';
+        } elseif ($groupId <= 0) {
+            $errors[] = 'Invalid group selected.';
+        } elseif ($groupCode === '' || $groupName === '') {
+            $errors[] = 'Group code and group name are required.';
+        } else {
+            $row = $pdo->prepare("SELECT group_code, group_name FROM inv_asset_item_type_groups WHERE group_id = ?");
+            $row->execute([$groupId]);
+            $old = $row->fetch(PDO::FETCH_ASSOC);
+            $dup = $pdo->prepare("SELECT COUNT(*) FROM inv_asset_item_type_groups WHERE group_code = ? AND group_id <> ?");
+            $dup->execute([$groupCode, $groupId]);
+            if (!$old) {
+                $errors[] = 'Group not found.';
+            } elseif ((int) $dup->fetchColumn() > 0) {
+                $errors[] = "Group code '$groupCode' already exists.";
+            } else {
+                $pdo->prepare("UPDATE inv_asset_item_type_groups SET group_code = ?, group_name = ?, description = ? WHERE group_id = ?")
+                    ->execute([$groupCode, $groupName, $groupDesc ?: null, $groupId]);
+                logInventoryAudit($pdo, 'inv_asset_item_type_groups', $groupId, 'UPDATE',
+                    "Group edited: {$old['group_code']} - {$old['group_name']} → $groupCode - $groupName");
+                $success = 'Updated group <strong>' . htmlspecialchars($groupCode) . ' — ' . htmlspecialchars($groupName) . '</strong>.';
+            }
+        }
+    }
+
+    /* Permanently delete a type (delete_asset_item_types, must be unused) */
+    if ($action === 'delete_type') {
+        $typeId = (int) ($_POST['item_type_id'] ?? 0);
+        if (!$canDelete) {
+            $errors[] = 'You do not have permission to delete asset item types.';
+        } elseif ($typeId > 0) {
+            $row = $pdo->prepare("SELECT type_code, type_name FROM inv_asset_item_types WHERE item_type_id = ?");
+            $row->execute([$typeId]);
+            $type = $row->fetch(PDO::FETCH_ASSOC);
+            if (!$type) {
+                $errors[] = 'Asset item type not found.';
+            } else {
+                $usage = aitUsageCounts($pdo, $typeId);
+                if ($usage) {
+                    $parts = [];
+                    foreach ($usage as $label => $cnt) $parts[] = "$cnt $label";
+                    $errors[] = "Cannot delete {$type['type_code']} — {$type['type_name']}: it is referenced by " . implode(', ', $parts) . '. Deactivate it instead.';
+                } else {
+                    try {
+                        $pdo->beginTransaction();
+                        $pdo->prepare("DELETE FROM inv_asset_item_types WHERE item_type_id = ?")->execute([$typeId]);
+                        logInventoryAudit($pdo, 'inv_asset_item_types', $typeId, 'DELETE', "Type deleted: {$type['type_code']} - {$type['type_name']}");
+                        $pdo->commit();
+                        $success = 'Deleted <strong>' . htmlspecialchars($type['type_code']) . ' — ' . htmlspecialchars($type['type_name']) . '</strong>.';
+                    } catch (Throwable $e) {
+                        if ($pdo->inTransaction()) $pdo->rollBack();
+                        error_log('Asset item type delete failed: ' . $e->getMessage());
+                        $errors[] = 'This type cannot be deleted because it is linked to other records. Deactivate it instead.';
+                    }
+                }
+            }
+        }
+    }
+
+    /* Permanently delete a group (delete_asset_item_types, must have no types) */
+    if ($action === 'delete_group') {
+        $groupId = (int) ($_POST['group_id'] ?? 0);
+        if (!$canDelete) {
+            $errors[] = 'You do not have permission to delete asset item type groups.';
+        } elseif ($groupId > 0) {
+            $row = $pdo->prepare("SELECT group_code, group_name FROM inv_asset_item_type_groups WHERE group_id = ?");
+            $row->execute([$groupId]);
+            $grp = $row->fetch(PDO::FETCH_ASSOC);
+            if (!$grp) {
+                $errors[] = 'Group not found.';
+            } else {
+                $cnt = $pdo->prepare("SELECT COUNT(*) FROM inv_asset_item_types WHERE group_id = ?");
+                $cnt->execute([$groupId]);
+                $typeCount = (int) $cnt->fetchColumn();
+                if ($typeCount > 0) {
+                    $errors[] = "Cannot delete group {$grp['group_code']}: it still contains $typeCount type(s). Delete or move them first.";
+                } else {
+                    try {
+                        $pdo->beginTransaction();
+                        $pdo->prepare("DELETE FROM inv_asset_item_type_groups WHERE group_id = ?")->execute([$groupId]);
+                        logInventoryAudit($pdo, 'inv_asset_item_type_groups', $groupId, 'DELETE', "Group deleted: {$grp['group_code']} - {$grp['group_name']}");
+                        $pdo->commit();
+                        $success = 'Deleted group <strong>' . htmlspecialchars($grp['group_code']) . ' — ' . htmlspecialchars($grp['group_name']) . '</strong>.';
+                    } catch (Throwable $e) {
+                        if ($pdo->inTransaction()) $pdo->rollBack();
+                        error_log('Asset item type group delete failed: ' . $e->getMessage());
+                        $errors[] = 'This group cannot be deleted because it is linked to other records.';
+                    }
+                }
+            }
+        }
+    }
+
     /* Redirect-after-post to avoid duplicate submissions */
     if (empty($errors)) {
         $qs = $success ? '?success=' . urlencode($success) : '';
@@ -257,6 +422,12 @@ foreach ($allTypes as $t) {
 
 // Active groups for the add-type dropdown (always active)
 $activeGroups = getAssetItemTypeGroups($pdo, true);
+
+// Total type count per group (active + inactive) — gates the group Delete button
+$typeCountsByGroup = [];
+foreach ($pdo->query("SELECT group_id, COUNT(*) AS n FROM inv_asset_item_types GROUP BY group_id") as $r) {
+    $typeCountsByGroup[(int) $r['group_id']] = (int) $r['n'];
+}
 
 require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
 ?>
@@ -326,6 +497,16 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                         </select>
                     </form>
                     <?php endif; ?>
+                    <?php if ($canEdit): ?>
+                    <button type="button" class="btn btn-sm btn-outline-light js-edit-group"
+                            data-group-id="<?= (int) $group['group_id'] ?>"
+                            data-group-code="<?= htmlspecialchars($group['group_code']) ?>"
+                            data-group-name="<?= htmlspecialchars($group['group_name']) ?>"
+                            data-group-desc="<?= htmlspecialchars($group['description'] ?? '') ?>"
+                            title="Edit group">
+                        <i class="bi bi-pencil"></i> Edit
+                    </button>
+                    <?php endif; ?>
                     <form method="post" class="d-inline">
                         <input type="hidden" name="action" value="toggle_group">
                         <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(ensureCsrfToken()) ?>">
@@ -334,6 +515,17 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                             <?= $group['is_active'] ? '<i class="bi bi-toggle-on"></i> Deactivate' : '<i class="bi bi-toggle-off"></i> Activate' ?>
                         </button>
                     </form>
+                    <?php if ($canDelete && empty($typeCountsByGroup[(int) $group['group_id']])): ?>
+                    <form method="post" class="d-inline"
+                          onsubmit="return confirm(<?= htmlspecialchars(json_encode('Permanently delete group ' . $group['group_code'] . ' — ' . $group['group_name'] . '? This cannot be undone.'), ENT_QUOTES) ?>);">
+                        <input type="hidden" name="action" value="delete_group">
+                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(ensureCsrfToken()) ?>">
+                        <input type="hidden" name="group_id" value="<?= $group['group_id'] ?>">
+                        <button type="submit" class="btn btn-sm btn-outline-danger" title="Delete group">
+                            <i class="bi bi-trash"></i> Delete
+                        </button>
+                    </form>
+                    <?php endif; ?>
                 </div>
             </div>
             <?php if ($group['description']): ?>
@@ -354,7 +546,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                                 <th>Type Name</th>
                                 <?php if ($hasClassificationColumns): ?><th style="width:280px">Asset Classification</th><?php endif; ?>
                                 <th style="width:100px" class="text-center">Status</th>
-                                <th style="width:100px" class="text-end">Action</th>
+                                <th style="width:<?= 100 + ($canEdit ? 40 : 0) + ($canDelete ? 50 : 0) ?>px" class="text-end">Action</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -384,7 +576,16 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                                         <span class="badge bg-secondary">Inactive</span>
                                     <?php endif; ?>
                                 </td>
-                                <td class="text-end">
+                                <td class="text-end text-nowrap">
+                                    <?php if ($canEdit): ?>
+                                    <button type="button" class="btn btn-sm btn-outline-primary py-0 px-2 me-1 js-edit-type"
+                                            data-type-id="<?= (int) $t['item_type_id'] ?>"
+                                            data-type-code="<?= htmlspecialchars($t['type_code']) ?>"
+                                            data-type-name="<?= htmlspecialchars($t['type_name']) ?>"
+                                            title="Edit type">
+                                        <i class="bi bi-pencil"></i>
+                                    </button>
+                                    <?php endif; ?>
                                     <form method="post" class="d-inline">
                                         <input type="hidden" name="action" value="toggle_type">
                                         <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(ensureCsrfToken()) ?>">
@@ -393,6 +594,17 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                                             <?= $t['is_active'] ? 'Deactivate' : 'Activate' ?>
                                         </button>
                                     </form>
+                                    <?php if ($canDelete): ?>
+                                    <form method="post" class="d-inline ms-1"
+                                          onsubmit="return confirm(<?= htmlspecialchars(json_encode('Permanently delete ' . $t['type_code'] . ' — ' . $t['type_name'] . '? This cannot be undone.'), ENT_QUOTES) ?>);">
+                                        <input type="hidden" name="action" value="delete_type">
+                                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(ensureCsrfToken()) ?>">
+                                        <input type="hidden" name="item_type_id" value="<?= $t['item_type_id'] ?>">
+                                        <button type="submit" class="btn btn-sm btn-danger py-0 px-2" title="Delete permanently">
+                                            <i class="bi bi-trash"></i>
+                                        </button>
+                                    </form>
+                                    <?php endif; ?>
                                 </td>
                             </tr>
                             <?php endforeach; ?>
@@ -510,10 +722,107 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
     </div>
 </div>
 
+<?php if ($canEdit): ?>
+<!-- ── Edit Type Modal ────────────────────────────────────────────────── -->
+<div class="modal fade" id="editTypeModal" tabindex="-1" aria-labelledby="editTypeModalLabel" aria-hidden="true">
+    <div class="modal-dialog">
+        <form method="post" class="modal-content">
+            <input type="hidden" name="action" value="edit_type">
+            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(ensureCsrfToken()) ?>">
+            <input type="hidden" name="item_type_id" id="editTypeId" value="<?= (int) ($_POST['item_type_id'] ?? 0) ?>">
+            <div class="modal-header bg-dark text-white">
+                <h5 class="modal-title" id="editTypeModalLabel"><i class="bi bi-pencil me-2"></i>Edit Asset Item Type</h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="mb-3">
+                    <label class="form-label fw-semibold">Type Code <span class="text-danger">*</span></label>
+                    <input type="text" name="type_code" id="editTypeCode" class="form-control text-uppercase" maxlength="20"
+                           value="<?= htmlspecialchars($_POST['type_code'] ?? '') ?>" required>
+                    <div class="form-text">Must be unique across all groups (e.g. OF 61).</div>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label fw-semibold">Type Name <span class="text-danger">*</span></label>
+                    <input type="text" name="type_name" id="editTypeName" class="form-control"
+                           value="<?= htmlspecialchars($_POST['type_name'] ?? '') ?>" required>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="submit" class="btn btn-primary"><i class="bi bi-check2"></i> Save Changes</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- ── Edit Group Modal ───────────────────────────────────────────────── -->
+<div class="modal fade" id="editGroupModal" tabindex="-1" aria-labelledby="editGroupModalLabel" aria-hidden="true">
+    <div class="modal-dialog">
+        <form method="post" class="modal-content">
+            <input type="hidden" name="action" value="edit_group">
+            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(ensureCsrfToken()) ?>">
+            <input type="hidden" name="group_id" id="editGroupId" value="<?= (int) ($_POST['group_id'] ?? 0) ?>">
+            <div class="modal-header bg-primary text-white">
+                <h5 class="modal-title" id="editGroupModalLabel"><i class="bi bi-pencil me-2"></i>Edit Asset Item Type Group</h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="mb-3">
+                    <label class="form-label fw-semibold">Group Code <span class="text-danger">*</span></label>
+                    <input type="text" name="group_code" id="editGroupCode" class="form-control text-uppercase" maxlength="20"
+                           value="<?= htmlspecialchars($_POST['group_code'] ?? '') ?>" required>
+                    <div class="form-text">Changing the prefix does not rename existing type codes.</div>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label fw-semibold">Group Name <span class="text-danger">*</span></label>
+                    <input type="text" name="group_name" id="editGroupName" class="form-control"
+                           value="<?= htmlspecialchars($_POST['group_name'] ?? '') ?>" required>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label fw-semibold">Description</label>
+                    <textarea name="group_description" id="editGroupDesc" class="form-control" rows="2"><?= htmlspecialchars($_POST['group_description'] ?? '') ?></textarea>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="submit" class="btn btn-primary"><i class="bi bi-check2"></i> Save Changes</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+    var typeModal  = new bootstrap.Modal(document.getElementById('editTypeModal'));
+    var groupModal = new bootstrap.Modal(document.getElementById('editGroupModal'));
+    document.querySelectorAll('.js-edit-type').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+            document.getElementById('editTypeId').value   = btn.dataset.typeId;
+            document.getElementById('editTypeCode').value = btn.dataset.typeCode;
+            document.getElementById('editTypeName').value = btn.dataset.typeName;
+            typeModal.show();
+        });
+    });
+    document.querySelectorAll('.js-edit-group').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+            document.getElementById('editGroupId').value   = btn.dataset.groupId;
+            document.getElementById('editGroupCode').value = btn.dataset.groupCode;
+            document.getElementById('editGroupName').value = btn.dataset.groupName;
+            document.getElementById('editGroupDesc').value = btn.dataset.groupDesc;
+            groupModal.show();
+        });
+    });
+});
+</script>
+<?php endif; ?>
+
 <?php
-/* Re-open the error modal if there are validation errors */
-if (!empty($errors)):
-    $modal = strpos(($_POST['action'] ?? ''), 'type') !== false ? 'addTypeModal' : 'addGroupModal';
+/* Re-open the add/edit modal if its submission had validation errors */
+$failedAction = $_POST['action'] ?? '';
+$modalByAction = ['add_type' => 'addTypeModal', 'add_group' => 'addGroupModal'];
+if ($canEdit) $modalByAction += ['edit_type' => 'editTypeModal', 'edit_group' => 'editGroupModal'];
+if (!empty($errors) && isset($modalByAction[$failedAction])):
+    $modal = $modalByAction[$failedAction];
 ?>
 <script>
 document.addEventListener('DOMContentLoaded', function () {
