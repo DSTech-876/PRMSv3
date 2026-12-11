@@ -469,6 +469,13 @@ a:hover { color: var(--dgc-green-dark); }
 
 .sidebar-group-items.is-open { grid-template-rows: 1fr; }
 
+/* Progressive enhancement: groups are only held closed once sidebar-nav.js has
+   initialised (it flags the nav with data-sidebar-groups-ready). If the script
+   fails to run for any reason, every group stays expanded instead of being
+   unreachable. */
+#sidebarMenu:not([data-sidebar-groups-ready]) .sidebar-group-items { grid-template-rows: 1fr; }
+#sidebarMenu:not([data-sidebar-groups-ready]) .sidebar-group-items { border-left-color: rgba(255,255,255,0.08); }
+
 /* Children are wrapped so collapsing can animate cleanly.
    No padding here: padding on the grid item would keep a closed group's row
    above zero height. Spacing lives on the inner children instead. */
