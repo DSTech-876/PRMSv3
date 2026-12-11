@@ -51,9 +51,18 @@ $success  = '';
 $canEdit   = hasPermission('edit_asset_item_types');
 $canDelete = hasPermission('delete_asset_item_types');
 
+/* Schema column limits (migrations/2026_07_24_asset_item_types.sql) */
+const AIT_CODE_MAX_LEN       = 20;
+const AIT_TYPE_NAME_MAX_LEN  = 200;
+const AIT_GROUP_NAME_MAX_LEN = 100;
+
 /**
  * Count rows in other tables that reference an asset item type.
- * Columns only exist after certain migrations, so each is checked first.
+ * Columns only exist after certain migrations, so each is checked first
+ * (a missing table/column is legitimately "no references"). Any query
+ * failure is propagated so callers never mistake "unknown" for "unused".
+ *
+ * @throws RuntimeException when usage could not be verified
  */
 function aitUsageCounts(PDO $pdo, int $typeId): array
 {
@@ -74,7 +83,8 @@ function aitUsageCounts(PDO $pdo, int $typeId): array
             $cnt = (int) $n->fetchColumn();
             if ($cnt > 0) $usage[$label] = $cnt;
         } catch (Throwable $e) {
-            // table missing — treat as unused
+            error_log("Asset item type usage check failed for $table: " . $e->getMessage());
+            throw new RuntimeException("Could not verify references in $label.", 0, $e);
         }
     }
     return $usage;
@@ -109,6 +119,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $errors[] = 'Please select a group.';
         } elseif ($typeName === '') {
             $errors[] = 'Type name is required.';
+        } elseif (mb_strlen($typeName) > AIT_TYPE_NAME_MAX_LEN) {
+            $errors[] = 'Type name must be ' . AIT_TYPE_NAME_MAX_LEN . ' characters or fewer.';
         } else {
             try {
                 $pdo->beginTransaction();
@@ -181,6 +193,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $errors[] = 'Group code is required.';
         } elseif ($groupName === '') {
             $errors[] = 'Group name is required.';
+        } elseif (mb_strlen($groupCode) > AIT_CODE_MAX_LEN) {
+            $errors[] = 'Group code must be ' . AIT_CODE_MAX_LEN . ' characters or fewer.';
+        } elseif (mb_strlen($groupName) > AIT_GROUP_NAME_MAX_LEN) {
+            $errors[] = 'Group name must be ' . AIT_GROUP_NAME_MAX_LEN . ' characters or fewer.';
         } else {
             try {
                 $dupChk = $pdo->prepare(
@@ -275,6 +291,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $errors[] = 'Invalid type selected.';
         } elseif ($typeCode === '' || $typeName === '') {
             $errors[] = 'Type code and type name are required.';
+        } elseif (mb_strlen($typeCode) > AIT_CODE_MAX_LEN) {
+            $errors[] = 'Type code must be ' . AIT_CODE_MAX_LEN . ' characters or fewer.';
+        } elseif (mb_strlen($typeName) > AIT_TYPE_NAME_MAX_LEN) {
+            $errors[] = 'Type name must be ' . AIT_TYPE_NAME_MAX_LEN . ' characters or fewer.';
         } else {
             $row = $pdo->prepare("SELECT type_code, type_name FROM inv_asset_item_types WHERE item_type_id = ?");
             $row->execute([$typeId]);
@@ -307,6 +327,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $errors[] = 'Invalid group selected.';
         } elseif ($groupCode === '' || $groupName === '') {
             $errors[] = 'Group code and group name are required.';
+        } elseif (mb_strlen($groupCode) > AIT_CODE_MAX_LEN) {
+            $errors[] = 'Group code must be ' . AIT_CODE_MAX_LEN . ' characters or fewer.';
+        } elseif (mb_strlen($groupName) > AIT_GROUP_NAME_MAX_LEN) {
+            $errors[] = 'Group name must be ' . AIT_GROUP_NAME_MAX_LEN . ' characters or fewer.';
         } else {
             $row = $pdo->prepare("SELECT group_code, group_name FROM inv_asset_item_type_groups WHERE group_id = ?");
             $row->execute([$groupId]);
@@ -339,23 +363,37 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!$type) {
                 $errors[] = 'Asset item type not found.';
             } else {
-                $usage = aitUsageCounts($pdo, $typeId);
-                if ($usage) {
-                    $parts = [];
-                    foreach ($usage as $label => $cnt) $parts[] = "$cnt $label";
-                    $errors[] = "Cannot delete {$type['type_code']} — {$type['type_name']}: it is referenced by " . implode(', ', $parts) . '. Deactivate it instead.';
-                } else {
+                try {
+                    $pdo->beginTransaction();
+                    /* Lock the type row so the usage check and DELETE are atomic; the
+                       RESTRICT FKs (migration 2026_12_11) are the authoritative guard. */
+                    if (dbSupportsSelectForUpdate($pdo)) {
+                        $pdo->prepare("SELECT item_type_id FROM inv_asset_item_types WHERE item_type_id = ? FOR UPDATE")->execute([$typeId]);
+                    }
                     try {
-                        $pdo->beginTransaction();
+                        $usage = aitUsageCounts($pdo, $typeId);
+                    } catch (RuntimeException $e) {
+                        $pdo->rollBack();
+                        $errors[] = "Cannot delete {$type['type_code']} — {$type['type_name']}: " . $e->getMessage() . ' Deletion was not performed; please try again or deactivate it instead.';
+                        $usage = null;
+                    }
+                    if ($usage === null) {
+                        // verification failed — error already recorded
+                    } elseif ($usage) {
+                        $pdo->rollBack();
+                        $parts = [];
+                        foreach ($usage as $label => $cnt) $parts[] = "$cnt $label";
+                        $errors[] = "Cannot delete {$type['type_code']} — {$type['type_name']}: it is referenced by " . implode(', ', $parts) . '. Deactivate it instead.';
+                    } else {
                         $pdo->prepare("DELETE FROM inv_asset_item_types WHERE item_type_id = ?")->execute([$typeId]);
                         logInventoryAudit($pdo, 'inv_asset_item_types', $typeId, 'DELETE', "Type deleted: {$type['type_code']} - {$type['type_name']}");
                         $pdo->commit();
                         $success = 'Deleted <strong>' . htmlspecialchars($type['type_code']) . ' — ' . htmlspecialchars($type['type_name']) . '</strong>.';
-                    } catch (Throwable $e) {
-                        if ($pdo->inTransaction()) $pdo->rollBack();
-                        error_log('Asset item type delete failed: ' . $e->getMessage());
-                        $errors[] = 'This type cannot be deleted because it is linked to other records. Deactivate it instead.';
                     }
+                } catch (Throwable $e) {
+                    if ($pdo->inTransaction()) $pdo->rollBack();
+                    error_log('Asset item type delete failed: ' . $e->getMessage());
+                    $errors[] = 'This type cannot be deleted because it is linked to other records. Deactivate it instead.';
                 }
             }
         }
@@ -645,7 +683,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                 <div class="mb-3">
                     <label class="form-label fw-semibold">Type Name <span class="text-danger">*</span></label>
                     <input type="text" name="type_name" class="form-control"
-                           placeholder="e.g. DESK (WOOD) CORNER UNIT"
+                           placeholder="e.g. DESK (WOOD) CORNER UNIT" maxlength="<?= AIT_TYPE_NAME_MAX_LEN ?>"
                            value="<?= htmlspecialchars($_POST['type_name'] ?? '') ?>"
                            required>
                     <div class="form-text">The code will be auto-generated based on the group (e.g. OF 61).</div>
@@ -693,7 +731,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                 <div class="mb-3">
                     <label class="form-label fw-semibold">Group Name <span class="text-danger">*</span></label>
                     <input type="text" name="group_name" class="form-control"
-                           placeholder="e.g. Vehicles"
+                           placeholder="e.g. Vehicles" maxlength="<?= AIT_GROUP_NAME_MAX_LEN ?>"
                            value="<?= htmlspecialchars($_POST['group_name'] ?? '') ?>"
                            required>
                 </div>
@@ -743,7 +781,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                 </div>
                 <div class="mb-3">
                     <label class="form-label fw-semibold">Type Name <span class="text-danger">*</span></label>
-                    <input type="text" name="type_name" id="editTypeName" class="form-control"
+                    <input type="text" name="type_name" id="editTypeName" class="form-control" maxlength="<?= AIT_TYPE_NAME_MAX_LEN ?>"
                            value="<?= htmlspecialchars($_POST['type_name'] ?? '') ?>" required>
                 </div>
             </div>
@@ -775,7 +813,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
                 </div>
                 <div class="mb-3">
                     <label class="form-label fw-semibold">Group Name <span class="text-danger">*</span></label>
-                    <input type="text" name="group_name" id="editGroupName" class="form-control"
+                    <input type="text" name="group_name" id="editGroupName" class="form-control" maxlength="<?= AIT_GROUP_NAME_MAX_LEN ?>"
                            value="<?= htmlspecialchars($_POST['group_name'] ?? '') ?>" required>
                 </div>
                 <div class="mb-3">
@@ -793,8 +831,8 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/includes/header.php';
 
 <script>
 document.addEventListener('DOMContentLoaded', function () {
-    var typeModal  = new bootstrap.Modal(document.getElementById('editTypeModal'));
-    var groupModal = new bootstrap.Modal(document.getElementById('editGroupModal'));
+    var typeModal  = bootstrap.Modal.getOrCreateInstance(document.getElementById('editTypeModal'));
+    var groupModal = bootstrap.Modal.getOrCreateInstance(document.getElementById('editGroupModal'));
     document.querySelectorAll('.js-edit-type').forEach(function (btn) {
         btn.addEventListener('click', function () {
             document.getElementById('editTypeId').value   = btn.dataset.typeId;
@@ -826,7 +864,7 @@ if (!empty($errors) && isset($modalByAction[$failedAction])):
 ?>
 <script>
 document.addEventListener('DOMContentLoaded', function () {
-    var m = new bootstrap.Modal(document.getElementById('<?= $modal ?>'));
+    var m = bootstrap.Modal.getOrCreateInstance(document.getElementById('<?= $modal ?>'));
     m.show();
 });
 </script>
