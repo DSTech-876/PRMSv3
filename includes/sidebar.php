@@ -5,6 +5,17 @@ $roleName = $_SESSION['role_name'] ?? '';
 $isActing = isActingRole();
 $actingRoles = isset($pdo) ? getActingRoles($pdo, $_SESSION['user_id'] ?? 0) : [];
 
+// Up to two initials for the avatar tile (e.g. "Jane Doe" → "JD").
+$userInitials = '';
+foreach (preg_split('/\s+/', trim($userName)) ?: [] as $part) {
+    if ($part !== '' && strlen($userInitials) < 2) {
+        $userInitials .= strtoupper(mb_substr($part, 0, 1));
+    }
+}
+if ($userInitials === '') {
+    $userInitials = 'U';
+}
+
 function active($url, $currentPage) {
     return strpos($currentPage, $url) !== false ? 'sidebar-active' : '';
 }
@@ -24,17 +35,22 @@ function isCollapsibleActive($urls, $currentPage) {
     <!-- BRAND -->
     <div class="sidebar-brand text-center mb-2 pb-3 border-bottom border-secondary">
         <a href="/dashboard/index.php" class="text-decoration-none text-white d-flex align-items-center justify-content-center gap-2">
-            <img src="/logo/cropped-Logo.png" alt="Logo" style="height:30px; filter: brightness(0) invert(1);">
-            <span class="fw-bold fs-5 tracking-wide">DGC IPAMS</span>
+            <span class="sidebar-brand-logo">
+                <img src="/logo/cropped-Logo.png" alt="Logo">
+            </span>
+            <span class="sidebar-brand-text">
+                <strong>DGC IPAMS</strong>
+                <small>Procurement &amp; Assets</small>
+            </span>
         </a>
     </div>
 
     <!-- USER PROFILE SECTION -->
     <div class="sidebar-user text-center mb-3 pb-3 border-bottom border-secondary px-3">
-        <div class="sidebar-avatar mx-auto mb-2">
-            <i class="bi bi-person-circle" style="font-size: 2.2rem; color: rgba(255,255,255,0.7);"></i>
+        <div class="sidebar-avatar mx-auto mb-2" aria-hidden="true">
+            <span class="sidebar-avatar-initials"><?= htmlspecialchars($userInitials) ?></span>
         </div>
-        <div class="fw-semibold small text-truncate"><?= htmlspecialchars($userName) ?></div>
+        <div class="sidebar-user-name text-truncate" title="<?= htmlspecialchars($userName) ?>"><?= htmlspecialchars($userName) ?></div>
         <?php if ($isActing): ?>
             <span class="badge bg-warning text-dark mt-1" style="font-size: 0.7rem;">
                 <i class="bi bi-lightning-fill me-1"></i>Acting: <?= htmlspecialchars($roleName) ?>
@@ -44,7 +60,7 @@ function isCollapsibleActive($urls, $currentPage) {
                 Primary: <?= htmlspecialchars(getPrimaryRoleName()) ?>
             </small>
         <?php else: ?>
-            <span class="badge mt-1" style="background: rgba(255,255,255,0.15); font-size: 0.7rem;">
+            <span class="sidebar-role-badge">
                 <?= htmlspecialchars($roleName) ?>
             </span>
         <?php endif; ?>
@@ -734,7 +750,7 @@ function isCollapsibleActive($urls, $currentPage) {
         <?php endif; ?>
 
         <!-- ===== ACCOUNT SECTION ===== -->
-        <li class="nav-item mt-3 border-top border-secondary pt-3">
+        <li class="nav-item sidebar-footer-actions">
             <a class="nav-link text-white sidebar-link <?= active('/change_password', $currentPage) ?>"
                href="/auth/change_password.php">
                 <i class="bi bi-key me-2"></i>Change Password
