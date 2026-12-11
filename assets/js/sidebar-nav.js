@@ -41,6 +41,17 @@
     if (!sidebar || sidebar.dataset.sidebarGroupsReady === '1') return;
     sidebar.dataset.sidebarGroupsReady = '1';
 
+    try {
+      initGroups(sidebar);
+    } catch (e) {
+      // Drop the flag so the CSS fallback leaves every group expanded rather
+      // than permanently collapsed with non-functional toggles.
+      delete sidebar.dataset.sidebarGroupsReady;
+      if (window.console && console.error) console.error('sidebar-nav init failed', e);
+    }
+  }
+
+  function initGroups(sidebar) {
     var toggles = Array.prototype.slice.call(
       sidebar.querySelectorAll('.sidebar-group-toggle')
     );

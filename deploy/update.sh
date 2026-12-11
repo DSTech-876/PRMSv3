@@ -166,6 +166,10 @@ composer install --no-dev --optimize-autoloader --quiet
 # ── File permissions ─────────────────────────────────────────
 log "Setting file permissions..."
 find "$APP_DIR" -type f -name "*.php" -exec chmod 644 {} \;
+# Static assets must be world-readable too; a restrictive umask during git pull
+# can otherwise leave newly added JS/CSS unreadable by the web server (403),
+# silently breaking front-end behaviour such as the collapsible sidebar.
+find "$APP_DIR/assets" -type f -exec chmod 644 {} \;
 find "$APP_DIR" -type d -exec chmod 755 {} \;
 chmod 640 "$ENV_FILE"
 chown -R www-data:www-data "$APP_DIR/uploads" 2>/dev/null || true

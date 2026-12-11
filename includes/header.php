@@ -96,8 +96,10 @@ if ($__prmsExportEnabled && empty($_SESSION['piams_export_csrf_token'])) {
          class="col-md-2 col-lg-2 d-md-block bg-dark sidebar collapse">
       <?php require_once $_SERVER['DOCUMENT_ROOT'].'/includes/sidebar.php'; ?>
     </nav>
-    <!-- Loaded here (not in the footer) so collapsed nav groups are resolved before first paint -->
-    <script src="/assets/js/sidebar-nav.js?v=<?= time() ?>"></script>
+    <!-- Inlined here (not in the footer) so collapsed nav groups are resolved before
+         first paint, and so the menu never depends on a separate request for
+         /assets/js/sidebar-nav.js that could 403/404 and leave groups stuck closed. -->
+    <script><?php readfile($_SERVER['DOCUMENT_ROOT'] . '/assets/js/sidebar-nav.js'); ?></script>
     <script>
       // Restore the sidebar's scroll position immediately (before first paint)
       // so it stays where the user left it after selecting a link/tab.
