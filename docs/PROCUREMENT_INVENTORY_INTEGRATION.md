@@ -173,6 +173,10 @@ default (**Inventory → Asset Item Types**), and the item/GRN forms filter the
 item-type list by the selected classification.
 
 Requires migration `migrations/2026_12_10_grn_asset_register_capture.sql`.
+Follow it with `migrations/2026_12_11_asset_item_type_fk_constraints.sql`, which
+adds `ON DELETE RESTRICT` foreign keys from `procurement_request_items`,
+`inv_grn_items` and `inv_asset_details` to `inv_asset_item_types`, so a
+referenced item type can never be deleted (the UI usage check is advisory only).
 
 ---
 
